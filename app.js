@@ -1,5 +1,5 @@
-const APP_VERSION = 'v6.1 Beta 2';
-const APP_VERSION_NUMBER = '6.1.0-beta.2';
+const APP_VERSION = 'v6.1 Beta 3';
+const APP_VERSION_NUMBER = '6.1.0-beta.3';
 const SCHEMA_VERSION = 7;
 const DB_NAME = 'word_recall_pwa_db';
 const DB_VERSION = 7;
@@ -2637,7 +2637,42 @@ function renderDashboard() {
 }
 
 
+// Display-only preference, intentionally separate from the learning database.
+let coverMode = (() => { try { return localStorage.getItem('word_recall_cover_mode_v1') === 'true'; } catch { return false; } })();
+function coverMeaning(text) {
+  const chars = Array.from(String(text || '').trim());
+  return chars.slice(0, 2).join('') + (chars.length > 2 ? '…（已遮盖）' : '');
+}
+function displayPrompt(item, phase) {
+  return coverMode ? (phase === 1 ? '听音回忆' : coverMeaning(item.meaning)) : (phase === 1 ? item.word : item.meaning);
+}
+function displayAnswerWord(item, phase) { return coverMode && phase === 1 ? '（英文已遮盖）' : item.word; }
+function displayAnswerMeaning(item, phase) { return coverMode && phase === 2 ? coverMeaning(item.meaning) : item.meaning; }
+function renderCoverControl(containerId, rerender) {
+  const host=document.getElementById(containerId);
+  if (!host) return;
+  let control=host.querySelector('[data-cover-control]');
+  if (!control) {
+    control=document.createElement('div');
+    control.dataset.coverControl='true';
+    control.className='card';
+    control.innerHTML='<label style="display:flex;align-items:center;gap:10px"><input type="checkbox" style="width:auto" aria-label="遮盖模式">遮盖模式</label><p class="small muted">英→中：仅听发音，核对后只看释义。中→英：释义仅露前两个字。关闭可查看完整内容。</p>';
+    host.prepend(control);
+  }
+  const checkbox=control.querySelector('input');
+  checkbox.checked=coverMode;
+  checkbox.disabled=reviewSubmitting;
+  checkbox.onchange=()=>{
+    if (reviewSubmitting) {checkbox.checked=coverMode;return;}
+    coverMode=checkbox.checked;
+    try {localStorage.setItem('word_recall_cover_mode_v1',String(coverMode));}
+    catch {showToast('遮盖已切换，但浏览器未能保存开关；刷新后可能重置');}
+    rerender();
+  };
+}
+
 function renderReview() {
+  renderCoverControl('review', renderReview);
   ensureNormalReviewSession();
   persistNormalReviewSession();
   const title = document.getElementById('reviewSectionTitle');
@@ -2729,10 +2764,10 @@ function renderReview() {
   const preActions = document.getElementById('reviewPreAnswerActions');
 
   modeText.textContent = session.phase === 1 ? '第一轮：英文 → 中文，先主动回忆目标义项' : '第二轮：中文 → 英文，输入英文拼写';
-  prompt.textContent = session.phase === 1 ? item.word : item.meaning;
+  prompt.textContent = displayPrompt(item, session.phase);
   const dueInfo = reviewContext.type === 'today' && normalReviewMode === 'due' ? getCoreDueInfo(item, todayStr()) : null;
   const sourceLabel = dueInfo ? `${dueInfo.interval} 天阶段｜${item.createdAt} 新增批次｜今日到期` : ((normalReviewMode === 'longterm') ? `长期巩固｜${item.nextReviewDate || '到期日未设置'}` : `${getReviewModeLabel()}｜${item.nextReviewDate || item.createdAt || '日期未知'}`);
-  meta.textContent = `${sourceLabel} ｜ 标签：${(item.tags || []).join(' / ') || '无'}`;
+  meta.textContent = coverMode ? sourceLabel : `${sourceLabel} ｜ 标签：${(item.tags || []).join(' / ') || '无'}`;
   inputWrap.classList.toggle('hidden', session.phase !== 2);
   if (session.phase === 2) input.value = session.inputValue;
 
@@ -2755,11 +2790,11 @@ function renderReview() {
   answerBox.classList.toggle('hidden', !session.showAnswer);
   ratingWrap.classList.toggle('hidden', !session.showAnswer);
   preActions.classList.toggle('hidden', session.showAnswer);
-  answerWord.textContent = item.word;
-  answerMeaning.textContent = item.meaning;
-  answerExample.textContent = item.example || '—';
-  answerExampleMeaning.textContent = item.exampleMeaning || '';
-  answerExampleMeaningRow.classList.toggle('hidden', !item.exampleMeaning);
+  answerWord.textContent = displayAnswerWord(item, session.phase);
+  answerMeaning.textContent = displayAnswerMeaning(item, session.phase);
+  answerExample.textContent = coverMode ? '（遮盖模式隐藏例句）' : (item.example || '—');
+  answerExampleMeaning.textContent = coverMode ? '' : (item.exampleMeaning || '');
+  answerExampleMeaningRow.classList.toggle('hidden', coverMode || !item.exampleMeaning);
   echoRow.classList.toggle('hidden', session.phase !== 2);
   attemptResult.textContent = session.inputValue || '未输入';
   autoJudge.textContent = '';
@@ -2945,6 +2980,7 @@ async function finishNormalReviewStep(rating, addToWrongBook) {
 }
 
 function renderWrongBook() {
+  renderCoverControl('wrongbook', renderWrongBook);
   const allItems = getWrongBookItems();
   const dueItems = getWrongBookItems({ dueOnly: true });
   renderWrongBookList(allItems);
@@ -2986,7 +3022,7 @@ function renderWrongBook() {
     <div class="summary-pill">${session.remedialRound ? `当天补强第 ${session.remedialRound} 轮 · ` : ''}小批次 ${Math.min(session.batchIndex + 1, batches.length)}/${batches.length} · 第 ${session.phase} 轮 · ${Math.min(session.wordIndex + 1, batch.length)}/${batch.length}</div>
     <p class="muted">${session.phase === 1 ? '第一轮：英文 → 中文' : '第二轮：中文 → 英文'} <span class="source-badge">${sourceText}</span></p>
     <div class="prompt-row">
-      <div class="prompt">${escapeHtml(session.phase === 1 ? item.word : item.meaning)}</div>
+      <div class="prompt">${escapeHtml(displayPrompt(item, session.phase))}</div>
       ${session.phase === 1 ? '<button class="icon-btn" id="wrongbookSpeakBtn" type="button" aria-label="播放发音">🔊</button>' : ''}
     </div>
     ${hintText ? `<div class="hint-box">${escapeHtml(hintText)}</div>` : ''}
@@ -2999,10 +3035,10 @@ function renderWrongBook() {
       </div>
     ` : `
       <div class="answer-box">
-        <div class="word-title-row"><p style="margin:0;"><strong>答案：</strong>${escapeHtml(item.word)}</p><button class="icon-btn" id="wrongbookAnswerSpeakBtn" type="button" aria-label="播放发音">🔊</button></div>
-        <p><strong>释义：</strong>${escapeHtml(item.meaning)}</p>
-        <p><strong>例句：</strong>${escapeHtml(item.example || '—')}</p>
-        ${item.exampleMeaning ? `<p><strong>例句中文：</strong>${escapeHtml(item.exampleMeaning)}</p>` : ''}
+        <div class="word-title-row"><p style="margin:0;"><strong>答案：</strong>${escapeHtml(displayAnswerWord(item, session.phase))}</p><button class="icon-btn" id="wrongbookAnswerSpeakBtn" type="button" aria-label="播放发音">🔊</button></div>
+        <p><strong>释义：</strong>${escapeHtml(displayAnswerMeaning(item, session.phase))}</p>
+        <p><strong>例句：</strong>${escapeHtml(coverMode ? '（遮盖模式隐藏例句）' : (item.example || '—'))}</p>
+        ${!coverMode && item.exampleMeaning ? `<p><strong>例句中文：</strong>${escapeHtml(item.exampleMeaning)}</p>` : ''}
         <p><strong>累计错误次数：</strong>${Number(item.errorCount || 0)}</p>
         <p><strong>当前连续掌握：</strong>${Number(item.masteryStreak || 0)} / 3</p>
         ${session.phase === 2 ? `<p><strong>你的拼写：</strong>${escapeHtml(session.inputValue || '未输入')}</p><p class="judge-text ${check?.checked ? (check.isCorrect ? 'judge-ok' : 'judge-bad') : 'judge-bad'}">${escapeHtml(check?.text || '')}</p>` : ''}

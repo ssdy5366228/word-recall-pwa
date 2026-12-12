@@ -1,4 +1,6 @@
-# Word Recall v6.1 Beta 2
+# 历史说明：Word Recall v6.1 Beta 2
+
+注意：这是此前Beta 2迁移修复的历史文档。本次Beta 3遮盖功能升级请看BETA3.md，不要照以下步骤恢复Beta 4.9备份。
 
 修复基线：v6.1 Beta 1（源自v6.0 Beta 4.9）。请先保留升级前完整 JSON 备份，再更新网站文件。
 
