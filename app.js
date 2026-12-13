@@ -1,5 +1,5 @@
-const APP_VERSION = 'v6.1 Beta 3';
-const APP_VERSION_NUMBER = '6.1.0-beta.3';
+const APP_VERSION = 'v6.1 Beta 4';
+const APP_VERSION_NUMBER = '6.1.0-beta.4';
 const SCHEMA_VERSION = 7;
 const DB_NAME = 'word_recall_pwa_db';
 const DB_VERSION = 7;
@@ -3571,6 +3571,10 @@ function closeEditModal() {
 }
 
 async function saveEditModal() {
+  if (reviewSubmitting || appLocked) {
+    showToast('请等待评分保存完成，或先处理数据保护提示');
+    return;
+  }
   const word = state.words.find(w => w.id === editingWordId);
   if (!word) return;
   const nextWord = document.getElementById('editWordInput').value.trim();
@@ -3596,9 +3600,16 @@ async function saveEditModal() {
     return;
   }
   closeEditModal();
-  resetNormalReviewSession();
-  resetWrongBookSession();
-  renderAll();
+  // Content edits keep stable word IDs: preserve queues, partial directional
+  // ratings, input, and remedial progress. The next review render reads fresh
+  // text from state.words. Do not render hidden review views here: rendering
+  // can start a new session or re-evaluate an unfinished spelling answer.
+  persistNormalReviewSession();
+  renderDashboard();
+  renderLibrary();
+  renderCalendar();
+  renderLog();
+  renderSettings();
   showToast('已保存修改');
   if (state.settings.cachePronunciationOnAdd !== false && nextWord) {
     setTimeout(() => prefetchPronunciation(nextWord), 0);

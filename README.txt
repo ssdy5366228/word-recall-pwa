@@ -1,4 +1,4 @@
-Word Recall v6.1 Beta 3
+Word Recall v6.1 Beta 4
 
 唯一开发基线：v6.0 Beta 4.8。
 
