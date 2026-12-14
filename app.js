@@ -1,6 +1,6 @@
-const APP_VERSION = 'v6.1 Beta 4';
-const APP_VERSION_NUMBER = '6.1.0-beta.4';
-const SCHEMA_VERSION = 7;
+const APP_VERSION = 'v6.2.0-beta.1';
+const APP_VERSION_NUMBER = '6.2.0-beta.1';
+const SCHEMA_VERSION = 8;
 const DB_NAME = 'word_recall_pwa_db';
 const DB_VERSION = 7;
 const STORE_APP = 'app';
@@ -266,11 +266,12 @@ function normalizeStoredCandidate(value, source, fallbackMeta = null) {
     const metadata = { ...(fallbackMeta || {}), ...(envelope?.metadata || {}) };
     if (metadata.checksum && metadata.checksum !== checksum && metadata.checksum !== rawChecksum) {
       return { ok: false, source, error: '校验值不一致', metadata };
+
     }
     return {
       ok: true,
       source,
-      state: prepared,
+      rawState,state: prepared,
       metadata: {
         revision: Math.max(0, Number(metadata.revision || 0)),
         savedAt: String(metadata.savedAt || ''),
@@ -508,7 +509,7 @@ async function restoreSnapshot(id) {
   const prepared = sanitizeImportedState(snapshot.state);
   if (prepared.words.length === 0 && !confirm('警告：这是0词快照，恢复将清空当前词库。仍要继续吗？')) throw new Error('已取消空快照恢复');
   if (snapshot.checksum && snapshot.checksum !== checksumState(prepared) && snapshot.checksum !== fnv1a(JSON.stringify(snapshot.state))) throw new Error('快照校验失败');
-  await createSnapshot('restore-before', state);
+  if(snapshot.state.schema!==8)prepared.originalKey=await protectOriginal(snapshot.state);if(!await createSnapshot('restore-before',state))throw Error('快照写入失败，未恢复');
   await saveState(prepared, { allowLargeDecrease: true, skipDailySnapshot: true });
   resetNormalReviewSession();
   resetWrongBookSession();
@@ -548,12 +549,12 @@ function bindFatalRecoveryEvents() {
     const file = event.target.files?.[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text());
+      const parsed = JSON.parse(await file.text());checkFile(parsed);
       const raw = parsed?.state && parsed?.metadata ? parsed.state : parsed;
       const shape = validateRawStateShape(raw);
       if (!shape.ok) throw new Error(shape.error);
       const prepared = sanitizeImportedState(raw);
-      await createSnapshot('fatal-import-before', state);
+      if(raw.schema!==8)prepared.originalKey=await protectOriginal(raw);await createSnapshot('fatal-import-before', state);
       await persistPreparedState(prepared, { allowLargeDecrease: true, migratedFrom: 'fatal-backup-import', migrationTime: new Date().toISOString() });
       location.reload();
     } catch (error) {
@@ -662,6 +663,7 @@ function captureDraftFromInputs(kind) {
 }
 
 function formatDate(date) {
+  if(!Number.isFinite(date.getTime())||date.getFullYear()<1000||date.getFullYear()>9999)throw Error('无效日期')
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, '0');
   const d = String(date.getDate()).padStart(2, '0');
@@ -673,6 +675,7 @@ function todayStr() {
 }
 
 function addDays(dateStr, days) {
+  if(!validDay(dateStr)||!Number.isSafeInteger(days))throw Error('日期或间隔无效')
   const d = new Date(`${dateStr}T00:00:00`);
   d.setDate(d.getDate() + days);
   return formatDate(d);
@@ -709,10 +712,7 @@ function worseRating(a, b) {
   return ratingRank(a) >= ratingRank(b) ? a : b;
 }
 
-function capRatingForHint(rating, usedHint) {
-  if (!usedHint) return rating;
-  return ratingRank(rating) < ratingRank('Hard') ? 'Hard' : rating;
-}
+function capRatingForHint(r,h,phase=2){return h?worseRating(r,phase===1?'Good':'Hard'):r}
 
 function splitMeanings(text) {
   return String(text || '').split(/[；;\n]+/).map(item => item.trim()).filter(Boolean);
@@ -1584,131 +1584,6 @@ function ensureWrongEntry(wordId, source = 'recent') {
   return entry;
 }
 
-function recordWeakOrError(wordId, rating, usedHint = false) {
-  const finalRating = capRatingForHint(rating, usedHint);
-  if (!['Hard', 'Again'].includes(finalRating)) return;
-  const word = state.words.find(item => item.id === wordId);
-  if (!word) return;
-  const entry = ensureWrongEntry(wordId, 'recent');
-  entry.lastResult = finalRating;
-  entry.masteryStreak = 0;
-  entry.recoveryStage = 0;
-  if (finalRating === 'Again') {
-    if (entry.lastErrorDate !== todayStr()) {
-      entry.errorCount = Math.max(1, Number(entry.errorCount || 0) + 1);
-      word.totalErrorCount = Math.max(0, Number(word.totalErrorCount || 0)) + 1;
-      entry.lastErrorDate = todayStr();
-    }
-    entry.againRecovery = true;
-    entry.recoverySuccessDate = '';
-    entry.sameDayRetestAt = 0;
-    entry.nextReviewDate = addDays(todayStr(), 1);
-  } else {
-    if (entry.lastWeakDate !== todayStr()) {
-      entry.weakCount = Math.max(0, Number(entry.weakCount || 0)) + 1;
-      word.weakCount = Math.max(0, Number(word.weakCount || 0)) + 1;
-      if (usedHint) word.hintUseCount = Math.max(0, Number(word.hintUseCount || 0)) + 1;
-      entry.lastWeakDate = todayStr();
-    }
-    entry.nextReviewDate = addDays(todayStr(), usedHint || entry.againRecovery ? 1 : RECOVERY_DAYS.Hard);
-  }
-}
-
-function settleRecoveryReview(wordId, rating, usedHint = false) {
-  const finalRating = capRatingForHint(rating, usedHint);
-  const entry = ensureWrongEntry(wordId, 'recent');
-  const word = state.words.find(item => item.id === wordId);
-  entry.lastReviewDate = todayStr();
-  entry.lastResult = finalRating;
-  if (['Hard', 'Again'].includes(finalRating)) {
-    recordWeakOrError(wordId, finalRating, usedHint);
-    return finalRating;
-  }
-  if (entry.lastErrorDate === todayStr()) {
-    if (!entry.sameDayRetestAt) entry.sameDayRetestAt = Date.now() + 10 * 60 * 1000;
-    else if (entry.sameDayRetestAt > 0 && Date.now() >= entry.sameDayRetestAt) entry.sameDayRetestAt = -1;
-    entry.nextReviewDate = addDays(todayStr(), 1);
-    return finalRating;
-  }
-  if (entry.againRecovery) {
-    if (entry.recoverySuccessDate === todayStr()) return finalRating;
-    entry.masteryStreak = entry.recoverySuccessDate === addDays(todayStr(), -1) ? entry.masteryStreak + 1 : 1;
-    entry.recoverySuccessDate = todayStr();
-    entry.sameDayRetestAt = 0;
-    entry.recoveryStage = entry.masteryStreak;
-    entry.nextReviewDate = addDays(todayStr(), entry.masteryStreak >= 3 ? 7 : 1);
-    if (entry.masteryStreak >= 3) {
-      entry.againRecovery = false;
-      entry.masteryStreak = 0;
-      entry.recoveryStage = 0;
-    }
-    return finalRating;
-  }
-  if (entry.recoverySuccessDate === todayStr()) return finalRating;
-  entry.recoverySuccessDate = todayStr();
-  entry.masteryStreak = Math.max(0, Number(entry.masteryStreak || 0)) + 1;
-  entry.recoveryStage = Math.max(0, Number(entry.recoveryStage || 0)) + (finalRating === 'Easy' ? 2 : 1);
-  if (entry.masteryStreak >= 3) {
-    state.wrongBook = state.wrongBook.filter(item => item.wordId !== wordId);
-    if (word) {
-      const resumeDays = finalRating === 'Easy' ? RECOVERY_DAYS.Easy : RECOVERY_DAYS.Good;
-      if (!word.nextReviewDate || word.nextReviewDate <= todayStr()) word.nextReviewDate = addDays(todayStr(), resumeDays);
-      word.lastReviewDate = todayStr();
-      word.lastFinalRating = finalRating;
-      word.catchupPending = false;
-    }
-  } else {
-    const nextDays = entry.masteryStreak >= 2 ? RECOVERY_DAYS.Easy : RECOVERY_DAYS[finalRating];
-    entry.nextReviewDate = addDays(todayStr(), nextDays);
-  }
-  if (word && usedHint) word.hintUseCount = Math.max(0, Number(word.hintUseCount || 0)) + 1;
-  return finalRating;
-}
-
-function advanceNormalSchedule(word, rating, usedHint = false) {
-  const finalRating = capRatingForHint(rating, usedHint);
-  const intervals = state.settings.intervals;
-  const lastIndex = Math.max(0, intervals.length - 1);
-  const current = Math.min(Math.max(0, Number(word.scheduleStage || 0)), lastIndex);
-  const step = finalRating === 'Easy' ? 2 : 1;
-  const next = Math.min(current + step, lastIndex);
-  const gap = next > current ? Math.max(1, intervals[next] - intervals[current]) : Math.max(1, intervals[lastIndex] || 180);
-  word.scheduleStage = next;
-  word.stageIndex = next;
-  word.nextReviewDate = addDays(todayStr(), gap);
-  word.lastReviewDate = todayStr();
-  word.lastFinalRating = finalRating;
-  word.catchupPending = false;
-  const reviewed = new Set(word.reviewedOnDates || []);
-  reviewed.add(todayStr());
-  word.reviewedOnDates = [...reviewed];
-  if (usedHint) word.hintUseCount = Math.max(0, Number(word.hintUseCount || 0)) + 1;
-}
-
-function reschedulePendingLegacyBacklog() {
-  const wordMap = new Map(state.words.map(word => [word.id, word]));
-  const pending = state.wrongBook.filter(item => item.active !== false && item.source === 'legacyBacklog' && !item.lastReviewDate);
-  pending.sort((a, b) => {
-    const countDiff = (Number(b.errorCount) || 0) - (Number(a.errorCount) || 0);
-    if (countDiff !== 0) return countDiff;
-    const wa = wordMap.get(a.wordId) || {};
-    const wb = wordMap.get(b.wordId) || {};
-    return String(wa.createdAt || '').localeCompare(String(wb.createdAt || '')) || String(wa.word || '').localeCompare(String(wb.word || ''));
-  });
-  pending.forEach((item, index) => {
-    item.nextReviewDate = addDays(todayStr(), Math.floor(index / state.settings.backlogDailyLimit));
-  });
-}
-
-function reschedulePendingNormalCatchup() {
-  const pending = state.words.filter(word => word.catchupPending && word.nextReviewDate >= todayStr());
-  pending.sort((a, b) => String(a.nextReviewDate || '').localeCompare(String(b.nextReviewDate || '')) || String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.word || '').localeCompare(String(b.word || '')));
-  pending.forEach((word, index) => {
-    word.nextReviewDate = addDays(todayStr(), Math.floor(index / state.settings.longTermDailyLimit));
-  });
-}
-
-
 function normalizeEnglish(text) {
   return String(text || '')
     .trim()
@@ -1737,7 +1612,7 @@ function getEnglishCheckResult(input, answer) {
 
 
 function normalizeIntervalsFromText(text) {
-  const vals = String(text || '').split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n >= 0);
+  const vals = String(text || '').split(',').map(s => Number(s.trim())).filter(n => Number.isInteger(n) && n <= 36500 && n >= 0);
   return [...new Set(vals)].sort((a, b) => a - b);
 }
 
@@ -1766,7 +1641,7 @@ function looksLikeMojibake(text) {
 }
 
 function ensureLongIntervals(values) {
-  const cleaned = [...new Set((values || []).map(Number).filter(n => Number.isFinite(n) && n >= 0))].sort((a, b) => a - b);
+  const cleaned = [...new Set((values || []).map(Number).filter(n => Number.isInteger(n) && n <= 36500 && n >= 0))].sort((a, b) => a - b);
   if (!cleaned.includes(0)) cleaned.unshift(0);
   if ((cleaned.at(-1) ?? 0) <= 30) {
     [60, 90, 180].forEach(day => {
@@ -1779,7 +1654,7 @@ function ensureLongIntervals(values) {
 function normalizeSettings(rawSettings = {}) {
   const intervals = ensureLongIntervals(Array.isArray(rawSettings.intervals) && rawSettings.intervals.length ? rawSettings.intervals : DEFAULT_INTERVALS);
   const dailyQuota = [5, 10].includes(Number(rawSettings.dailyQuota)) ? Number(rawSettings.dailyQuota) : 5;
-  const backlogDailyLimit = [5, 8, 10].includes(Number(rawSettings.backlogDailyLimit)) ? Number(rawSettings.backlogDailyLimit) : 8;
+  const backlogDailyLimit=bounded(rawSettings.backlogDailyLimit,5);
   const parsedNormalBacklogLimit = Number(rawSettings.longTermDailyLimit);
   const longTermDailyLimit = Number.isFinite(parsedNormalBacklogLimit) ? Math.min(999, Math.max(0, Math.floor(parsedNormalBacklogLimit))) : 10;
   const parsedWeakLimit = Number(rawSettings.weakDailyLimit);
@@ -1793,7 +1668,7 @@ function normalizeSettings(rawSettings = {}) {
     ? Boolean(rawSettings.cachePronunciationOnAdd)
     : true;
   return {
-    dailyQuota,
+    ...preferences(rawSettings),dailyQuota,
     intervals,
     batchSize: dailyQuota,
     backlogDailyLimit,
@@ -1804,58 +1679,6 @@ function normalizeSettings(rawSettings = {}) {
     cachePronunciationOnAdd,
     pronunciationSettingsVersion: PRONUNCIATION_SETTINGS_VERSION,
   };
-}
-
-function computeLegacyNextSchedule(word, intervals) {
-  const reviewed = new Set(Array.isArray(word.reviewedOnDates) ? word.reviewedOnDates : []);
-  let nextIndex = 0;
-  for (let i = 0; i < intervals.length; i += 1) {
-    const dueDate = addDays(word.createdAt || todayStr(), intervals[i]);
-    if (reviewed.has(dueDate)) nextIndex = Math.min(i + 1, intervals.length - 1);
-    else break;
-  }
-  const dueDate = addDays(word.createdAt || todayStr(), intervals[nextIndex] || 0);
-  return { nextIndex, dueDate };
-}
-
-function initializeMissingNormalSchedules(words, settings) {
-  const overdue = [];
-  words.forEach(word => {
-    if (word.nextReviewDate) return;
-    const legacy = computeLegacyNextSchedule(word, settings.intervals);
-    word.scheduleStage = legacy.nextIndex;
-    word.stageIndex = legacy.nextIndex;
-    if (legacy.dueDate >= todayStr()) {
-      word.nextReviewDate = legacy.dueDate;
-    } else {
-      overdue.push({ word, dueDate: legacy.dueDate });
-    }
-  });
-  overdue.sort((a, b) => a.dueDate.localeCompare(b.dueDate) || String(a.word.createdAt || '').localeCompare(String(b.word.createdAt || '')) || String(a.word.word || '').localeCompare(String(b.word.word || '')));
-  overdue.forEach((item, index) => {
-    item.word.nextReviewDate = addDays(todayStr(), Math.floor(index / settings.longTermDailyLimit));
-    item.word.scheduleMigratedAt = todayStr();
-    item.word.catchupPending = true;
-  });
-}
-
-function initializeMissingBacklogSchedules(wrongBook, words, settings) {
-  const wordMap = new Map(words.map(word => [word.id, word]));
-  const missing = wrongBook.filter(item => item.active !== false && !item.nextReviewDate);
-  missing.sort((a, b) => {
-    const countDiff = (Number(b.errorCount) || 0) - (Number(a.errorCount) || 0);
-    if (countDiff !== 0) return countDiff;
-    const wa = wordMap.get(a.wordId) || {};
-    const wb = wordMap.get(b.wordId) || {};
-    const dateDiff = String(wa.createdAt || '').localeCompare(String(wb.createdAt || ''));
-    if (dateDiff !== 0) return dateDiff;
-    return String(wa.word || '').localeCompare(String(wb.word || ''));
-  });
-  missing.forEach((item, index) => {
-    item.source = item.source || 'legacyBacklog';
-    item.nextReviewDate = addDays(todayStr(), Math.floor(index / settings.backlogDailyLimit));
-    item.firstScheduledAt = todayStr();
-  });
 }
 
 function sanitizeImportedState(parsed) {
@@ -1870,7 +1693,7 @@ function sanitizeImportedState(parsed) {
       const wordId = String(item.wordId);
       const existing = seen.get(wordId);
       const normalized = {
-        wordId,
+        ...item,wordId,
         // Historical Again dates do not enroll legacy words in the new recovery plan.
         againRecovery: item.againRecovery === true,
         recoverySuccessDate: String(item.recoverySuccessDate || ''),
@@ -1892,28 +1715,7 @@ function sanitizeImportedState(parsed) {
     });
   }
   const wrongBook = [...seen.values()];
-  const wordMapForCounts = new Map(words.map(word => [word.id, word]));
-  wrongBook.forEach(item => {
-    const word = wordMapForCounts.get(item.wordId);
-    if (word) word.totalErrorCount = Math.max(Number(word.totalErrorCount || 0), Number(item.errorCount || 0));
-  });
-  const logs = Array.isArray(raw.logs)
-    ? raw.logs.map((log, i) => ({
-        id: String(log?.id || `log_${i}_${Date.now()}`),
-        ts: String(log?.ts || ''),
-        word: String(log?.word || ''),
-        source: String(log?.source || ''),
-        pass: String(log?.pass || ''),
-        rating: String(log?.rating || ''),
-        addedToWrongBook: Boolean(log?.addedToWrongBook),
-        inputValue: String(log?.inputValue || ''),
-        usedHint: Boolean(log?.usedHint),
-        forcedAgain: Boolean(log?.forcedAgain),
-      }))
-    : [];
-  initializeMissingNormalSchedules(words, settings);
-  initializeMissingBacklogSchedules(wrongBook, words, settings);
-  return { settings, words, wrongBook, logs };
+  return migrate(raw,settings,words,wrongBook,Array.isArray(raw.logs)?raw.logs:[]);
 }
 
 function getBatchSize() {
@@ -1922,7 +1724,7 @@ function getBatchSize() {
 
 function normalizeWord(word = {}) {
   const normalized = {
-    id: String(word.id || uuid()),
+    ...word,id: String(word.id || uuid()),
     word: String(word.word || ''),
     meaning: String(word.meaning || ''),
     example: String(word.example || ''),
@@ -1961,10 +1763,7 @@ function getWrongBookIds() {
   return new Set((state.wrongBook || []).filter(item => item.active !== false).map(item => item.wordId));
 }
 
-function isRecoveryDue(entry) {
-  return !entry.nextReviewDate || entry.nextReviewDate <= todayStr()
-    || (entry.lastErrorDate === todayStr() && entry.sameDayRetestAt > 0 && entry.sameDayRetestAt <= Date.now());
-}
+function isRecoveryDue(e){return ready(e,todayStr(),Date.now())}
 
 function getWrongBookItems(options = {}) {
   const dueOnly = Boolean(options.dueOnly);
@@ -1993,6 +1792,7 @@ function getWrongBookItems(options = {}) {
 }
 
 function dateDiffDays(fromDate, toDate) {
+  if(!validDay(fromDate)||!validDay(toDate))throw Error('无法计算日期差')
   const from = new Date(`${fromDate}T00:00:00`);
   const to = new Date(`${toDate}T00:00:00`);
   return Math.round((to - from) / 86400000);
@@ -2006,34 +1806,8 @@ function getLongTermIntervals() {
   return state.settings.intervals.filter(day => day > 30);
 }
 
-function getCoreDueInfo(word, targetDate = todayStr()) {
-  const age = dateDiffDays(word.createdAt || targetDate, targetDate);
-  const interval = getCoreIntervals().find(day => day === age);
-  if (interval == null) return null;
-  if ((word.reviewedOnDates || []).includes(targetDate)) return null;
-  return { interval, stageIndex: state.settings.intervals.indexOf(interval) };
-}
-
-function getNormalQueueGroups(targetDate = todayStr()) {
-  const sorter = (a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.word || '').localeCompare(String(b.word || ''));
-  const coreDue = [];
-  const longTermDue = [];
-
-  state.words.forEach(word => {
-    const coreInfo = getCoreDueInfo(word, targetDate);
-    if (coreInfo) {
-      coreDue.push(word);
-      return;
-    }
-    const stage = Math.min(Number(word.scheduleStage || 0), state.settings.intervals.length - 1);
-    const interval = state.settings.intervals[stage] ?? 0;
-    if (interval > 30 && word.nextReviewDate && word.nextReviewDate <= targetDate && !(word.reviewedOnDates || []).includes(targetDate)) {
-      longTermDue.push(word);
-    }
-  });
-
-  return { coreDue: coreDue.sort(sorter), longTermDue: longTermDue.sort((a, b) => String(a.nextReviewDate || '').localeCompare(String(b.nextReviewDate || '')) || sorter(a, b)) };
-}
+function getCoreDueInfo(w,d=todayStr()){const [k,date,interval]=normalTask(w,d);return k==='due'&&date<=d?{interval,stageIndex:state.settings.intervals.indexOf(interval)}:null}
+function getNormalQueueGroups(d=todayStr()){const coreDue=[],longTermDue=[];for(const w of state.words){const [k,date]=normalTask(w,d);if(date<=d)(k==='due'?coreDue:longTermDue).push(w)}return {coreDue,longTermDue}}
 
 function getTodayDueWords(targetDate = todayStr()) {
   return getNormalQueueGroups(targetDate).coreDue;
@@ -2048,16 +1822,7 @@ function getLogDateStr(log) {
   return Number.isNaN(parsed.getTime()) ? '' : formatDate(parsed);
 }
 
-function getTodayCompletedTaskKeys(mode, targetDate = todayStr()) {
-  const source = getReviewModeLabel(mode);
-  const keys = new Set();
-  (state.logs || []).forEach(log => {
-    if (log?.source !== source || log?.pass !== '中→英' || getLogDateStr(log) !== targetDate) return;
-    const key = log.wordId || log.word;
-    if (key) keys.add(String(key));
-  });
-  return keys;
-}
+function getTodayCompletedTaskKeys(k,d){return finished(k,d)}
 
 function getSavedTodayTaskSession(mode) {
   const key = `today:${mode}`;
@@ -2066,32 +1831,14 @@ function getSavedTodayTaskSession(mode) {
   return saved && !saved.completed ? saved : null;
 }
 
-function getTodayTaskProgress(mode, dueAvailableCount, dailyLimit = null) {
-  const completed = getTodayCompletedTaskKeys(mode).size;
-  const saved = getSavedTodayTaskSession(mode);
-  let total;
-  if (saved?.queueIds?.length) {
-    total = saved.queueIds.length;
-  } else if (dailyLimit == null) {
-    total = completed + Math.max(0, Number(dueAvailableCount || 0));
-  } else {
-    total = Math.min(Math.max(0, Number(dailyLimit || 0)), completed + Math.max(0, Number(dueAvailableCount || 0)));
-  }
-  return { completed: Math.min(completed, total), total, done: total > 0 && completed >= total };
-}
+function getTodayTaskProgress(k,n){const completed=finished(k).size,total=completed+n;return {completed,total,done:total>0&&!n}}
 
 function formatTaskProgressMeta(progress) {
   if (!progress.total) return '今日无任务';
   return `今日 ${progress.completed}/${progress.total}${progress.done ? ' · 已完成' : ''}`;
 }
 
-function getTodayLongTermWords(targetDate = todayStr()) {
-  const limit = Math.max(0, Number(state.settings.longTermDailyLimit || 0));
-  const completed = getTodayCompletedTaskKeys('longterm', targetDate).size;
-  const remainingLimit = Math.max(0, limit - completed);
-  const words = getNormalQueueGroups(targetDate).longTermDue;
-  return remainingLimit === 0 ? [] : words.slice(0, remainingLimit);
-}
+function getTodayLongTermWords(){return plan().longterm}
 
 function getBatchSummary(targetDate = todayStr()) {
   const dueWords = getTodayDueWords(targetDate);
@@ -2227,7 +1974,7 @@ async function loadState() {
   }
 
   candidates.sort(compareCandidates);
-  const selected = candidates[0];
+  const selected=candidates[0];if([idbMeta,localMeta].some(m=>m?.schemaVersion>SCHEMA_VERSION)){setFatalDataError('数据版本较新，已停止写入');return false}
   const knownMetas = [localMeta, idbMeta, ...candidates.map(item => item.metadata)].filter(Boolean).sort((a, b) => Number(b.revision || 0) - Number(a.revision || 0));
   const strongestMeta = knownMetas[0] || selected.metadata;
   const selectedWordCount = selected.state.words.length;
@@ -2248,11 +1995,10 @@ async function loadState() {
   lastKnownMeta = { ...selected.metadata, ...strongestMeta };
   setInitializedFlag();
 
-  const isMigration = selected.source.startsWith('legacy-');
-  const isVersionUpgrade = Boolean(selected.metadata.appVersion) && selected.metadata.appVersion !== APP_VERSION_NUMBER;
-  // Version upgrades preserve all existing scheduling fields. Only a new Again
-  // rating enrolls a word; damaged Beta 1 dates must be restored from a backup.
-  if (isMigration || isVersionUpgrade) {
+  const isMigration=selected.rawState.schema!==8,isVersionUpgrade=selected.metadata.appVersion!==APP_VERSION_NUMBER;
+  if(isMigration||isVersionUpgrade){
+    try{state.originalKey=await protectOriginal(selected.rawState)}catch(e){setFatalDataError('升级前备份失败：'+e.message);return false}
+
     const migrationSource = isVersionUpgrade ? `${selected.source}:${selected.metadata.appVersion}->${APP_VERSION_NUMBER}` : selected.source;
     await createSnapshot(`migration-before:${migrationSource}`, state);
     await persistPreparedState(state, {
@@ -2279,7 +2025,7 @@ async function saveState(nextState = state, options = {}) {
       await createSnapshot('daily-first-save', state);
       options = { ...options, lastDailySnapshotDate: todayStr() };
     }
-    if (options.snapshotReason) await createSnapshot(options.snapshotReason, state);
+    if(options.snapshotReason && !await createSnapshot(options.snapshotReason,state))throw Error('操作前快照失败，已停止');
     return persistPreparedState(prepared, options);
   };
   saveQueue = saveQueue.catch(() => undefined).then(task);
@@ -2299,15 +2045,18 @@ function setReviewControlsDisabled(disabled) {
 
 async function runReviewSubmission(kind, operation) {
   if (reviewSubmitting || appLocked) return;
+  const running=kind==='normal'?reviewSession:wrongBookSession;if(!running||running.sessionDate!==todayStr()){reviewSession=wrongBookSession=null;renderAll();showToast('已跨日，任务顺延，请重新进入');return}
   reviewSubmitting = true;
-  const beforeState = cloneValue(state);
+  let committed=false;const beforeState = cloneValue(state);
   const beforeNormal = reviewSession ? cloneValue(reviewSession) : null;
   const beforeWrong = wrongBookSession ? cloneValue(wrongBookSession) : null;
   setReviewControlsDisabled(true);
   showToast('处理中…');
   try {
     await operation();
-    await saveState();
+    const key=kind==="normal"?running.contextKey:"wrong";const current=kind==="normal"?reviewSession:wrongBookSession;retainSessions(key,current);if(current&&!current.completed&&!current.roundCompleted)state.sessions[key]=cloneValue(current);if(kind!=="normal")reviewSession=null;
+
+    await saveState();committed=true;
     reviewSubmitting = false;
     persistNormalReviewSession();
     reviewSubmitting = true;
@@ -2319,7 +2068,7 @@ async function runReviewSubmission(kind, operation) {
     }
     renderDashboard();
   } catch (error) {
-    state = beforeState;
+    if(committed){showToast('评分已保存，界面更新失败，请刷新');return}state = beforeState;
     reviewSession = beforeNormal;
     wrongBookSession = beforeWrong;
     reviewSubmitting = false;
@@ -2342,25 +2091,11 @@ async function runReviewSubmission(kind, operation) {
 }
 
 
-function readReviewSessions() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(LS_REVIEW_SESSIONS_KEY) || '{}');
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeReviewSessions(sessions) {
-  try {
-    localStorage.setItem(LS_REVIEW_SESSIONS_KEY, JSON.stringify(sessions || {}));
-  } catch (error) {
-    console.warn('复习会话保存失败', error);
-  }
-}
+function readReviewSessions(){return state.sessions||{}}
+function writeReviewSessions(s){state.sessions=s||{}}
 
 function persistNormalReviewSession() {
-  if (reviewSubmitting || !reviewSession || !reviewSession.contextKey) return;
+  if (reviewSubmitting || !reviewSession || !reviewSession.contextKey||reviewSession.sessionDate!==todayStr()) return;
   const sessions = readReviewSessions();
   if (reviewSession.completed) delete sessions[reviewSession.contextKey];
   else sessions[reviewSession.contextKey] = cloneValue(reviewSession);
@@ -2411,21 +2146,8 @@ function resetWrongBookSession() {
   wrongBookSession = null;
 }
 
-function getTodayBacklogWords() {
-  const limit = Math.max(0, Number(state.settings.backlogDailyLimit || 0));
-  const completed = getTodayCompletedTaskKeys('backlog').size;
-  const remainingLimit = Math.max(0, limit - completed);
-  const items = getWrongBookItems({ dueOnly: true }).filter(item => item.source !== 'recent');
-  return remainingLimit === 0 ? [] : items.slice(0, remainingLimit);
-}
-
-function getTodayWeakWords() {
-  const limit = Math.max(0, Number(state.settings.weakDailyLimit || 0));
-  const completed = [...getTodayCompletedTaskKeys('weak')].filter(id => !getWrongEntry(id)?.againRecovery).length;
-  const remainingLimit = Math.max(0, limit - completed);
-  const items = getWrongBookItems({ dueOnly: true }).filter(item => item.source === 'recent');
-  return [...items.filter(item => item.againRecovery), ...items.filter(item => !item.againRecovery).slice(0, remainingLimit)];
-}
+function getTodayBacklogWords(){return plan().backlog}
+function getTodayWeakWords(){return plan().weak}
 
 function getReviewModeLabel(mode = normalReviewMode) {
   return ({ due: '今日到期', backlog: '历史积压', longterm: '长期巩固', weak: '薄弱词恢复' })[mode] || '复习';
@@ -2457,7 +2179,7 @@ function buildStableNormalOrder(queue) {
     });
     return ordered;
   }
-  return shuffleArray(queue.map(word => word.id));
+  return queue.map(w=>w.id);
 }
 
 function startNormalReviewSession() {
@@ -2488,7 +2210,7 @@ function startNormalReviewSession() {
 }
 
 function startWrongBookSession(queueOverride = null, remedialRound = 0) {
-  const queue = queueOverride || getWrongBookItems({ dueOnly: true });
+  const queue=queueOverride||allowedWrong();
   wrongBookSession = {
     type: 'wrongbook',
     sessionDate: todayStr(),
@@ -2522,21 +2244,12 @@ function ensureNormalReviewSession() {
     startNormalReviewSession();
     return;
   }
-  if (reviewSession.completed && reviewContext.type === 'today' && buildNormalQueue().length > 0) {
+  if ((reviewSession.completed||!reviewSession.queueIds.length) && reviewContext.type === 'today' && buildNormalQueue().length > 0) {
     startNormalReviewSession();
   }
 }
 
-function ensureWrongBookSession() {
-  if (wrongBookSession && wrongBookSession.sessionDate !== todayStr()) wrongBookSession = null;
-  if (!wrongBookSession || wrongBookSession.batchSize !== getBatchSize()) {
-    startWrongBookSession();
-    return;
-  }
-  if ((wrongBookSession.completed || wrongBookSession.roundCompleted) && getWrongBookItems({ dueOnly: true }).length === 0) {
-    startWrongBookSession();
-  }
-}
+function ensureWrongBookSession(){wrongBookSession??=state.sessions?.wrong;if(!wrongBookSession||wrongBookSession.sessionDate!==todayStr()||wrongBookSession.roundCompleted||!wrongBookSession.queueIds.length)startWrongBookSession()}
 
 function getSessionBatch(session) {
   if (session.type === 'wrongbook') {
@@ -2565,6 +2278,7 @@ function getSessionBatch(session) {
 }
 
 function renderDashboard() {
+  reportLink();
   const today = todayStr();
   const groups = getNormalQueueGroups(today);
   const dueWords = groups.coreDue;
@@ -2582,10 +2296,10 @@ function renderDashboard() {
   const batchSummary = getBatchSummary(today);
 
   const dueProgress = getTodayTaskProgress('due', dueWords.length);
-  const backlogProgress = getTodayTaskProgress('backlog', legacyDue, state.settings.backlogDailyLimit);
-  const longTermProgress = getTodayTaskProgress('longterm', longTermAll.length, state.settings.longTermDailyLimit);
+  const backlogProgress = getTodayTaskProgress('backlog', backlogReleased.length, state.settings.backlogDailyLimit);
+  const longTermProgress = getTodayTaskProgress('longterm', longTermReleased.length, state.settings.longTermDailyLimit);
   const weakCompleted = getTodayCompletedTaskKeys('weak').size;
-  const pendingRetests = activeWrong.filter(item => item.lastErrorDate === today && item.sameDayRetestAt > Date.now());
+  const pendingRetests = activeWrong.filter(item => item.sameDayRetestAt > Date.now());
   const weakProgress = { completed: weakCompleted, total: weakCompleted + weakReleased.length, done: weakReleased.length === 0 && pendingRetests.length === 0 };
   const coreIntervalsText = getCoreIntervals().join('/') || '未设置';
   const longTermIntervalsText = getLongTermIntervals().join('/') || '未设置';
@@ -2604,7 +2318,7 @@ function renderDashboard() {
     <p>① 今日到期（${coreIntervalsText} 天）：<strong>${dueProgress.completed}/${dueProgress.total}</strong>${dueProgress.done ? '，已完成。' : '。'}</p>
     <p>② 历史积压：当前待处理 <strong>${legacyDue}</strong> 个；今日 <strong>${backlogProgress.completed}/${backlogProgress.total}</strong>${backlogProgress.done ? '，已完成。' : '。'}</p>
     <p>③ 长期巩固（${longTermIntervalsText} 天）：当前待处理 <strong>${longTermAll.length}</strong> 个；今日 <strong>${longTermProgress.completed}/${longTermProgress.total}</strong>${longTermProgress.done ? '，已完成。' : '。'}</p>
-    <p>④ 当日 Again：先完成补救，10分钟后返回薄弱词恢复做独立复测。待复测 ${pendingRetests.length} 个。次日起连续3天各完成一次；中断或答错重新计数。</p>
+    <p>④ 当日 Again：先完成补救，10分钟后返回薄弱词恢复做独立复测。待复测 ${pendingRetests.length} 个。次日起连续${state.settings.chain}天各完成一次；漏日重计，Hard 退一级，Again 重启。</p>
     <p>⑤ 薄弱词恢复（Again到期不受额度限制）：当前待处理 <strong>${recentDue}</strong> 个；今日 <strong>${weakProgress.completed}/${weakProgress.total}</strong>${weakProgress.done ? '，已完成。' : '。'}</p>
     <p>今天已录入新词 <strong>${newCount}</strong> / ${state.settings.dailyQuota}。${newCount < state.settings.dailyQuota ? `还可新增 <strong>${state.settings.dailyQuota - newCount}</strong> 个。` : '<span style="color:#059669">今日新词目标已达到。</span>'}</p>
   `;
@@ -2613,20 +2327,20 @@ function renderDashboard() {
     <p>1. 今日到期按 ${descendingCore} 天批次排列，批次内随机；全部先完成英文→中文，再按相同顺序完成中文→英文。</p>
     <p>2. 首页四个任务共用同一复习界面；完成一个任务后返回今日页，再自行选择下一项。</p>
     <p>3. 历史积压、长期巩固和普通薄弱词按每日上限释放；Again恢复词额外全部释放；今日进度按完成两轮的单词计数。</p>
-    <p>4. Again 会在当前任务两轮结束后进入当日循环；Hard / Again 同时记录到后续薄弱词恢复；Again连续3天成功后7天再验证。</p>
-    <p>5. 轻提示后本题最高只能判 Hard；“不会，显示答案”自动判 Again。</p>
+    <p>4. Again 会在当前任务两轮结束后进入当日循环；Hard / Again 同时记录到后续薄弱词恢复；Again连续${state.settings.chain}天成功后${state.settings.verifyDays}天再验证。</p>
+    <p>5. 轻提示后本题中文提示最高 Good，英文提示最高 Hard；“不会，显示答案”自动判 Again。</p>
   `;
   const duePhase1Done = batchSummary.reduce((sum, item) => sum + item.phase1Done, 0);
   const duePhase2Done = batchSummary.reduce((sum, item) => sum + item.phase2Done, 0);
   document.getElementById('batchSummary').innerHTML = batchSummary.length
     ? `<p><strong>整体进度：</strong>英→中 ${duePhase1Done}/${dueWords.length}；中→英 ${duePhase2Done}/${dueWords.length}</p>`
       + batchSummary.map(item => `
-        <p>${item.interval} 天前批次｜${item.sourceDate} 新增：共 <strong>${item.count}</strong> 个；
+        <p>${item.interval} 天节点（含顺延）：共 <strong>${item.count}</strong> 个；
         英→中剩余 <strong>${item.phase1Remaining}</strong>；中→英剩余 <strong>${item.phase2Remaining}</strong></p>
       `).join('')
     : '<p class="muted">今天没有 0–30 天阶段真正到期的单词。</p>';
   document.getElementById('appVersionLine').textContent = `Version: ${APP_VERSION}`;
-  const openTask = mode => {
+  const openTask = mode => {if(['weak','backlog'].includes(mode)&&state.sessions.wrong?.sessionDate===todayStr()){switchTab('wrongbook');return}
     activateNormalReviewTask(mode, { type: 'today', sourceDate: null });
     switchTab('review');
   };
@@ -2835,7 +2549,7 @@ function renderReview() {
   };
 
   const apply = rating => runReviewSubmission('normal', async () => {
-    const finalRating = capRatingForHint(rating, session.usedHint);
+    const finalRating = capRatingForHint(rating, session.usedHint,session.phase);
     await finishNormalReviewStep(finalRating, finalRating === 'Again');
   });
 
@@ -2852,12 +2566,13 @@ function renderReview() {
 
   if (session.usedHint) {
     ratingWrap.innerHTML = `
-      <div class="small muted">本题使用了轻提示，最高只能判 Hard。</div>
+      <div class="small muted">本题使用了轻提示，中文提示最高 Good，英文提示最高 Hard。</div>
       <div class="button-row wrap">
         <button class="btn hard" data-action="hard">Hard</button>
         <button class="btn again" data-action="again">Again</button>
       </div>
     `;
+    if(session.usedHint&&session.phase===1)hintGood(ratingWrap,apply);
     ratingWrap.querySelector('[data-action="hard"]').onclick = () => apply('Hard');
     ratingWrap.querySelector('[data-action="again"]').onclick = () => apply('Again');
     return;
@@ -2874,7 +2589,8 @@ function renderReview() {
   `;
   ratingWrap.querySelector('[data-action="easy"]').onclick = () => apply('Easy');
   ratingWrap.querySelector('[data-action="good"]').onclick = () => apply('Good');
-  ratingWrap.querySelector('[data-action="hard"]').onclick = () => apply('Hard');
+  if(session.usedHint&&session.phase===1)hintGood(ratingWrap,apply);
+    ratingWrap.querySelector('[data-action="hard"]').onclick = () => apply('Hard');
   ratingWrap.querySelector('[data-action="again"]').onclick = () => apply('Again');
 }
 
@@ -2902,6 +2618,7 @@ async function finishNormalReviewStep(rating, addToWrongBook) {
     addedToWrongBook: addToWrongBook, inputValue: session.inputValue,
     usedHint: Boolean(session.usedHint), forcedAgain: Boolean(session.forcedAgain),
   });
+  scorePair(session,item,prev,false);
 
   const isLastWordInBatch = session.wordIndex >= batch.length - 1;
   const isLastBatch = session.batchIndex >= batches.length - 1;
@@ -2932,38 +2649,7 @@ async function finishNormalReviewStep(rating, addToWrongBook) {
     return;
   }
 
-  const failedIds = [];
-  (session.currentPoolIds || []).forEach(id => {
-    const result = session.roundRatings[id] || {};
-    const word = state.words.find(w => w.id === id);
-    if (!word) return;
-    const usedHint = Boolean(result.hint1 || result.hint2);
-    const hadAgain = result.phase1 === 'Again' || result.phase2 === 'Again';
-    let finalRating = capRatingForHint(worseRating(result.phase1, result.phase2), usedHint);
-    if (hadAgain) finalRating = 'Again';
-    word.lastReviewDate = todayStr();
-    word.lastFinalRating = finalRating || word.lastFinalRating;
-    if (['Hard', 'Again'].includes(finalRating)) recordWeakOrError(id, finalRating, usedHint);
-    if (hadAgain) {
-      failedIds.push(id);
-      return;
-    }
-    if (normalReviewMode === 'backlog' || normalReviewMode === 'weak') {
-      settleRecoveryReview(id, finalRating, usedHint);
-      if (getCoreDueInfo(word, todayStr())) advanceNormalSchedule(word, finalRating, usedHint);
-      return;
-    }
-    const recovery = getWrongEntry(id);
-    if (recovery && isRecoveryDue(recovery) && !['Hard', 'Again'].includes(finalRating)) settleRecoveryReview(id, finalRating, usedHint);
-    if (normalReviewMode === 'due') {
-      const info = getCoreDueInfo(word, todayStr());
-      if (info) {
-        word.scheduleStage = info.stageIndex;
-        word.stageIndex = info.stageIndex;
-      }
-    }
-    advanceNormalSchedule(word, finalRating, usedHint);
-  });
+  const failedIds=session.currentPoolIds.filter(id=>getWrongEntry(id)?.step==='instant');
 
   session.roundRatings = {};
   session.batchIndex = 0;
@@ -3040,7 +2726,7 @@ function renderWrongBook() {
         <p><strong>例句：</strong>${escapeHtml(coverMode ? '（遮盖模式隐藏例句）' : (item.example || '—'))}</p>
         ${!coverMode && item.exampleMeaning ? `<p><strong>例句中文：</strong>${escapeHtml(item.exampleMeaning)}</p>` : ''}
         <p><strong>累计错误次数：</strong>${Number(item.errorCount || 0)}</p>
-        <p><strong>当前连续掌握：</strong>${Number(item.masteryStreak || 0)} / 3</p>
+        <p><strong>恢复状态：</strong>${escapeHtml(stageText(item))}</p>
         ${session.phase === 2 ? `<p><strong>你的拼写：</strong>${escapeHtml(session.inputValue || '未输入')}</p><p class="judge-text ${check?.checked ? (check.isCorrect ? 'judge-ok' : 'judge-bad') : 'judge-bad'}">${escapeHtml(check?.text || '')}</p>` : ''}
       </div>
       <div id="wrongbookActions"></div>
@@ -3087,20 +2773,22 @@ function renderWrongBook() {
 
   const actions = document.getElementById('wrongbookActions');
   const submit = rating => runReviewSubmission('wrongbook', async () => {
-    await finishWrongBookReviewStep(capRatingForHint(rating, session.usedHint));
+    await finishWrongBookReviewStep(capRatingForHint(rating, session.usedHint,session.phase));
   });
 
   if (session.forcedAgain || session.autoAgainReady) {
     actions.innerHTML = `<div class="small" style="color:#be123c">${session.forcedAgain ? '已选择“不会”，本题判为 Again。' : '拼写不匹配，本题自动判为 Again。'}</div><div class="button-row wrap"><button class="btn again" data-action="again">已判 Again，下一题</button></div>`;
     actions.querySelector('[data-action="again"]').onclick = () => submit('Again');
   } else if (session.usedHint) {
-    actions.innerHTML = `<div class="small muted">使用轻提示后最高只能判 Hard。</div><div class="button-row wrap"><button class="btn hard" data-action="hard">Hard</button><button class="btn again" data-action="again">Again</button></div>`;
+    actions.innerHTML = `<div class="small muted">使用轻提示后中文提示最高 Good，英文提示最高 Hard。</div><div class="button-row wrap"><button class="btn hard" data-action="hard">Hard</button><button class="btn again" data-action="again">Again</button></div>`;
+    if(session.usedHint&&session.phase===1)hintGood(actions,submit);
     actions.querySelector('[data-action="hard"]').onclick = () => submit('Hard');
     actions.querySelector('[data-action="again"]').onclick = () => submit('Again');
   } else {
-    actions.innerHTML = `<div class="small muted">两个方向完成后统一安排下次复习；连续 3 次掌握后退出活跃队列。</div><div class="button-row wrap"><button class="btn easy" data-action="easy">Easy</button><button class="btn good" data-action="good">Good</button><button class="btn hard" data-action="hard">Hard</button><button class="btn again" data-action="again">Again</button></div>`;
+    actions.innerHTML = `<div class="small muted">两个方向完成后统一安排下次复习；按当前恢复阶段安排复核。</div><div class="button-row wrap"><button class="btn easy" data-action="easy">Easy</button><button class="btn good" data-action="good">Good</button><button class="btn hard" data-action="hard">Hard</button><button class="btn again" data-action="again">Again</button></div>`;
     actions.querySelector('[data-action="easy"]').onclick = () => submit('Easy');
     actions.querySelector('[data-action="good"]').onclick = () => submit('Good');
+    if(session.usedHint&&session.phase===1)hintGood(actions,submit);
     actions.querySelector('[data-action="hard"]').onclick = () => submit('Hard');
     actions.querySelector('[data-action="again"]').onclick = () => submit('Again');
   }
@@ -3135,6 +2823,7 @@ async function finishWrongBookReviewStep(rating) {
     usedHint: Boolean(session.usedHint),
     forcedAgain: Boolean(session.forcedAgain),
   });
+  scorePair(session,item,result,true);
 
   const isLastWordInBatch = session.wordIndex >= batch.length - 1;
   const isLastBatch = session.batchIndex >= batches.length - 1;
@@ -3153,14 +2842,8 @@ async function finishWrongBookReviewStep(rating) {
     return;
   }
 
-  const usedHint = Boolean(result.hint1 || result.hint2);
-  const hadAgain = result.phase1 === 'Again' || result.phase2 === 'Again';
-  let finalRating = capRatingForHint(worseRating(result.phase1, result.phase2), usedHint);
-  if (hadAgain) finalRating = 'Again';
-  settleRecoveryReview(item.id, finalRating, usedHint);
-  const normalWord = state.words.find(word => word.id === item.id);
-  if (normalWord && finalRating !== 'Again' && getCoreDueInfo(normalWord, todayStr())) advanceNormalSchedule(normalWord, finalRating, usedHint);
-  if (finalRating === 'Again') session.remedialIds.push(item.id);
+  if(getWrongEntry(item.id)?.step==='instant')session.remedialIds.push(item.id);
+
   delete session.roundRatings[item.id];
 
   if (!isLastWordInBatch) {
@@ -3252,7 +2935,7 @@ function renderWordCardHtml(word, extraHtml = '', options = {}) {
   const swipeable = Boolean(options.swipeable && (editable || deletable));
   const stage = Math.min(Number(word.scheduleStage || word.stageIndex || 0), state.settings.intervals.length - 1);
   const interval = state.settings.intervals[stage] ?? state.settings.intervals.at(-1) ?? 0;
-  const recoveryHtml = entry ? ` · <span class="recovery-meta">薄弱词下次：${escapeHtml(entry.nextReviewDate || '待安排')}</span>` : '';
+  const recoveryHtml = entry ? ` · <span class="recovery-meta">${escapeHtml(stageText(entry))} 下次：${escapeHtml(entry.nextReviewDate || '待安排')}</span>` : '';
   const bodyHtml = `
       <div class="word-head">
         <div>
@@ -3264,7 +2947,7 @@ function renderWordCardHtml(word, extraHtml = '', options = {}) {
       <div style="margin-top:8px;">${escapeHtml(word.example || '—')}</div>
       ${word.exampleMeaning ? `<div class="small muted" style="margin-top:4px;">${escapeHtml(word.exampleMeaning)}</div>` : ''}
       <div class="pills">${(word.tags || []).map(tag => `<span class="pill">${escapeHtml(tag)}</span>`).join('')}</div>
-      <div class="small muted" style="margin-top:8px;">录入：${escapeHtml(word.createdAt || '')} · 正常下次：${escapeHtml(word.nextReviewDate || '未安排')}${wrongCount ? ` · 累计错误：${wrongCount}` : ''}${recoveryHtml}${extraHtml}</div>
+      <div class="small muted" style="margin-top:8px;">录入：${escapeHtml(word.createdAt || '')} · 正常下次：${escapeHtml(word.unscheduled?"待分批补习":normalTask(word)[1])}${wrongCount ? ` · 累计错误：${wrongCount}` : ''}${recoveryHtml}${extraHtml}</div>
       ${(!swipeable && (editable || deletable)) ? `<div class="word-actions">${editable ? '<button class="btn" data-action="edit">编辑</button>' : ''}${deletable ? '<button class="btn danger-outline" data-action="delete">删除</button>' : ''}</div>` : ''}
     `;
 
@@ -3416,6 +3099,7 @@ function renderLog() {
 function renderSettings() {
   document.getElementById('dailyQuotaSelect').value = String(state.settings.dailyQuota);
   document.getElementById('intervalInput').value = state.settings.intervals.join(',');
+  renderPrefs();
   document.getElementById('backlogDailyLimitSelect').value = String(state.settings.backlogDailyLimit);
   document.getElementById('longTermDailyLimitSelect').value = String(state.settings.longTermDailyLimit);
   document.getElementById('weakDailyLimitSelect').value = String(state.settings.weakDailyLimit ?? 10);
@@ -3478,8 +3162,8 @@ function renderSettings() {
       </div>`;
     document.getElementById('confirmImportBtn').onclick = async () => {
       if (!pendingImportState) return;
-      const importedState = sanitizeImportedState(pendingImportState);
-      await saveState(importedState, { allowLargeDecrease: true, snapshotReason: 'import-before' });
+      const importedState = sanitizeImportedState(pendingImportState);if(pendingImportState.schema!==8){try{importedState.originalKey=await protectOriginal(pendingImportState)}catch(e){showToast(e.message);return}}
+      try{await saveState(importedState,{allowLargeDecrease:true,snapshotReason:'import-before'})}catch(e){showToast(e.message);return}
       pendingImportState = null;
       pendingImportPreview = null;
       exportPreviewText = '';
@@ -3528,12 +3212,12 @@ function switchTab(tabId) {
   document.querySelectorAll('.view').forEach(el => el.classList.remove('active'));
   document.getElementById(tabId).classList.add('active');
   document.querySelectorAll('.bottom-nav button').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tabId));
-  if (tabId === 'review') {
+  if(tabId==='dashboard')renderDashboard();if(tabId==='review'){
     renderReview();
   }
   if (tabId === 'calendarTab') renderCalendar();
   if (tabId === 'library') renderLibrary();
-  if (tabId === 'wrongbook') renderWrongBook();
+  if(tabId==='wrongbook'){if(!state.sessions.wrong)wrongBookSession=null;renderWrongBook()}
   if (tabId === 'log') renderLog();
   if (tabId === 'settings') renderSettings();
 }
@@ -3869,11 +3553,11 @@ function bindEvents() {
       renderSettings();
       return showToast('复习间隔不能为空');
     }
-    const oldIntervals = state.settings.intervals;
+    if(!confirm('确认保存复习设置？已排日期将保留，新参数用于后续安排。'))return;const oldIntervals = state.settings.intervals;
     state.settings.dailyQuota = dailyQuota;
     state.settings.batchSize = dailyQuota;
     state.settings.intervals = nextIntervals;
-    state.settings.backlogDailyLimit = Number(document.getElementById('backlogDailyLimitSelect').value) || 8;
+    state.settings.backlogDailyLimit = Number(document.getElementById('backlogDailyLimitSelect').value) || 0;
     state.settings.longTermDailyLimit = Math.min(999, Math.max(0, Number(document.getElementById('longTermDailyLimitSelect').value) || 0));
     state.settings.weakDailyLimit = Math.min(999, Math.max(0, Number(document.getElementById('weakDailyLimitSelect').value) || 0));
     state.settings.pronunciationLocale = document.getElementById('pronunciationLocaleSelect').value || 'en-US';
@@ -3884,8 +3568,8 @@ function bindEvents() {
       const nextStage = remapStageIndex(oldIntervals, nextIntervals, word.scheduleStage || word.stageIndex || 0);
       return { ...word, scheduleStage: nextStage, stageIndex: nextStage };
     });
-    reschedulePendingLegacyBacklog();
-    reschedulePendingNormalCatchup();
+    for(const k of Object.keys(knobs))state.settings[k]=bounded(document.getElementById('pref-'+k).value,state.settings[k],1,9999);state.sessions={};
+
     settingsMessage = `已保存：正常间隔 ${nextIntervals.join(', ')} 天；历史积压每天 ${state.settings.backlogDailyLimit} 个；长期巩固每天最多 ${state.settings.longTermDailyLimit} 个；薄弱词每天最多 ${state.settings.weakDailyLimit} 个。`;
     await saveState();
     resetNormalReviewSession();
@@ -3919,7 +3603,7 @@ function bindEvents() {
     const file = event.target.files?.[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text());
+      const parsed = JSON.parse(await file.text());checkFile(parsed);
       const rawImported = parsed?.state && parsed?.metadata ? parsed.state : parsed;
       const shape = validateRawStateShape(rawImported);
       if (!shape.ok) throw new Error(shape.error);
@@ -3929,7 +3613,7 @@ function bindEvents() {
         const fields = [word.word, word.meaning, word.example, word.exampleMeaning, ...(Array.isArray(word.tags) ? word.tags : [])];
         return acc + (fields.some(value => looksLikeMojibake(value)) ? 1 : 0);
       }, 0);
-      pendingImportState = normalized;
+      pendingImportState = rawImported;
       pendingImportPreview = {
         fileName: file.name,
         wordCount: words.length,
@@ -4032,11 +3716,371 @@ async function cleanupLegacyPronunciationCaches() {
 async function registerSW() {
   if ('serviceWorker' in navigator) {
     try {
-      await navigator.serviceWorker.register(`./sw.js?v=${APP_VERSION_NUMBER}`);
+      const reg=await navigator.serviceWorker.register('./sw.js?v='+APP_VERSION_NUMBER,{updateViaCache:'none'});reg.update().catch(()=>{});navigator.serviceWorker.addEventListener('controllerchange',()=>showToast('缓存版本已更新，完成当前任务后重新打开'))
     } catch {
       // ignore
     }
   }
+}
+
+// Schema 8. Dates are local calendar dates; retest deadlines are absolute milliseconds.
+const knobs={goal:[65,'全局目标（词）'],ops:[160,'操作预警（次）'],minutes:[45,'有效分钟目标'],hardDays:[3,'Hard 首复天数'],hintDays:[1,'提示 Hard 天数'],verifyDays:[7,'恢复末次间隔（天）'],legacyDays:[7,'历史复核（天）'],chain:[3,'Again 连续天数']}
+function bounded(x,f,min=0,max=999){return Number.isInteger(+x)&&+x>=min&&+x<=max?+x:f}
+function checkFile(parsed){
+  const {exportMetadata,...data}=parsed
+  const sum=exportMetadata?.checksum||parsed.metadata?.checksum
+  if(sum&&checksumState(exportMetadata?data:parsed.state)!==sum)throw Error('文件校验失败，请改用完整原始备份')
+}
+function preferences(s){return Object.fromEntries(Object.entries(knobs).map(([k,[v]])=>[k,bounded(s[k],v,1,9999)]))}
+function validDay(x){return typeof x==='string'&&/^[1-9]\d{3}-\d\d-\d\d$/.test(x)&&Number.isFinite(Date.parse(x))&&new Date(x).toISOString().slice(0,10)===x}
+function migrate(raw,settings,words,wrongBook,logs){
+  if(raw.schema>8||raw.exportMetadata?.schemaVersion>8)throw Error('需要更高版本')
+  if(new Set(words.map(w=>w.id)).size!==words.length||wrongBook.length!==(raw.wrongBook||[]).length)throw Error('重复 ID 或错词关联缺失，已停止转换')
+  const today=todayStr(),I=settings.intervals,active=new Set(wrongBook.filter(e=>e.active).map(e=>e.wordId))
+  const repair={words:words.length,logs:logs.length,records:wrongBook.length,badDates:0,missing:0,stages:0,queued:0,badRecovery:0}
+  for(const w of words){
+    if(!validDay(w.createdAt))throw Error('录入日期无法推断：'+w.word)
+    if(!w.reviewedOnDates.every(validDay))w.reviewedOnDates=w.reviewedOnDates.filter(validDay)
+    const old=dateDiffDays(w.createdAt,today)>30
+    w.scheduleStage=bounded(w.scheduleStage,0,0,I.length-1)
+    const gap=old&&I[w.scheduleStage]<=30
+    if(gap&&!active.has(w.id))repair.missing++
+    const invalid=!validDay(w.nextReviewDate)
+    if(invalid&&w.nextReviewDate)repair.badDates++
+    if(old&&!raw.schema&&!gap)w.coreFinished=true
+    if(invalid||(!raw.schema&&gap)){
+      if(!old&&!w.catchupPending&&!w.nextReviewDate)w.nextReviewDate=w.createdAt
+      else {
+        w.catchupPending=true
+        if(invalid){w.unscheduled=true;w.nextReviewDate=today}
+      }
+    }
+    if(w.catchupPending)repair.queued++
+  }
+  const byId=new Map(words.map(w=>[w.id,w]))
+  for(const e of wrongBook){
+    if(!validDay(e.nextReviewDate)){e.nextReviewDate=today;repair.badRecovery++}
+    if(e.source!=='recent'||!e.active)continue
+    byId.get(e.wordId).wasWeak=true
+    if(!e.step){
+      repair.stages++
+      e.step=e.againRecovery?(e.sameDayRetestAt>0?'wait':e.lastErrorDate===today&&!e.sameDayRetestAt?'instant':'chain'):'hard'
+      e.credit=Math.min(e.againRecovery?settings.chain-1:1,e.masteryStreak)
+      if(e.step==='instant')e.nextReviewDate=today
+    }
+  }
+  return {settings,words,wrongBook,logs,schema:8,originalKey:raw.originalKey||'',repair:raw.repair||repair,days:raw.days||{},sessions:raw.sessions||{}}
+}
+async function protectOriginal(raw){
+  if(!db)throw Error('迁移需要 IndexedDB，未写入')
+  const key='before-schema8-'+checksumState(raw)
+  const existing=await dbGetFrom(STORE_META,key)
+  if(existing){
+    if(JSON.stringify(existing)!==JSON.stringify(raw))throw Error('备份键冲突')
+    return key
+  }
+  await dbPutTo(STORE_META,raw,key)
+  if(JSON.stringify(await dbGetFrom(STORE_META,key))!==JSON.stringify(raw))throw Error('原始备份回读不一致')
+  return key
+}
+function normalTask(w,d=todayStr()){
+  const I=state.settings.intervals
+  if(w.catchupPending)return ['catchup',w.nextReviewDate]
+  if(!w.coreFinished){
+    const last=Math.max(-1,...w.reviewedOnDates.filter(validDay).map(x=>dateDiffDays(w.createdAt,x)))
+    const nodes=I.filter(n=>n<=30&&n>last)
+    if(nodes.length){
+      const age=dateDiffDays(w.createdAt,d),node=nodes.filter(n=>n<=age).at(-1)??nodes[0]
+      return ['due',addDays(w.createdAt,nodes[0]),node]
+    }
+  }
+  return ['longterm',w.nextReviewDate]
+}
+function advance(w,t,r,d){
+  const I=state.settings.intervals,first=I.findIndex(n=>n>30),end=I.length-1
+  w.reviewedOnDates=[...new Set([...w.reviewedOnDates,d])]
+  w.catchupPending=false;w.unscheduled=false
+  let index=t[0]==='due'?I.indexOf(t[2]):Math.max(first-1,w.scheduleStage)
+  let next=Math.min(end,index+((r==='Easy'&&index>=first)?2:1))
+  w.stageIndex=w.scheduleStage=next
+  w.coreFinished=next>=first
+  w.nextReviewDate=w.coreFinished?addDays(d,next===index?I[end]:I[next]-I[index]):addDays(w.createdAt,I[next])
+}
+function lane(e){return !e?.active?'':e.source==='verify'?'verify':e.source!=='recent'?'backlog':e.againRecovery?'again':'weak'}
+function ready(e,d,now){return e.step==='wait'?e.sameDayRetestAt<=now:e.nextReviewDate<=d}
+function group(k){return ({again:'weak',verify:'backlog',catchup:'longterm'})[k]||k}
+const lanes=['due','weak','again','backlog','verify','longterm','catchup']
+function inventory(d,now){
+  const rows=Object.fromEntries(lanes.map(k=>[k,{total:0,due:0,late:0,future:0}]))
+  const add=(k,date,ok)=>{const a=rows[k];a.total++;if(!ok)a.future++;else if(date<d)a.late++;else a.due++}
+  for(const w of state.words){const [k,date]=normalTask(w,d);add(k,date,date<=d)}
+  for(const e of state.wrongBook)if(lane(e))add(lane(e),e.nextReviewDate,ready(e,d,now))
+  return rows
+}
+function dayData(d=todayStr()){
+  return state.days[d]??={events:[],seconds:0,before:inventory(d,Date.now()),size:state.words.length}
+}
+function trend(d){
+  let days=Object.keys(state.days).filter(x=>x<d&&x>=addDays(d,-7)).sort().map(x=>state.days[x])
+  const events=days.flatMap(x=>x.events),net=events.reduce((n,e)=>n+e.delta,0)
+  return {days,net,events}
+}
+function plan(d=todayStr(),now=Date.now()){
+  const s=state.settings,day=state.days[d]||{events:[],seconds:0},hist=trend(d)
+  const list={weak:[],backlog:[],longterm:[],due:[]},taken=new Set(),done=new Set(day.events.map(x=>x.id))
+  const limits={weak:s.weakDailyLimit,backlog:s.backlogDailyLimit,longterm:s.longTermDailyLimit}
+  for(const x of day.events)if(x.slot in limits)limits[x.slot]--
+  const map=new Map(state.words.map(w=>[w.id,w]))
+  function take(k,w){if(!taken.has(w.id)){taken.add(w.id);done.add(w.id);list[k].push(w);return true}}
+  const pool={weak:[],backlog:[],longterm:[]}
+  for(const e of state.wrongBook){
+    const k=lane(e)
+    if(!k||!ready(e,d,now))continue
+    const bonus=Math.min(6,e.errorCount+e.weakCount)+Math.min(5,e.failures||0)+(e.credit?9:0)+(e.lastResult==='Again'?3:0)+(k==='verify'?7:0)
+    pool[group(k)].push({w:map.get(e.wordId),p:dateDiffDays(e.nextReviewDate,d)+bonus,k,e})
+  }
+  for(const w of state.words){
+    const [k,date]=normalTask(w,d)
+    if(date>d)continue
+    if(k==='due')take('due',w)
+    else pool.longterm.push({w,k,p:dateDiffDays(date,d)+Math.min(30,dateDiffDays(validDay(w.lastReviewDate)?w.lastReviewDate:w.createdAt,d)/10)+(w.lastFinalRating==='Again'?4:0)})
+  }
+  for(const a of Object.values(pool))a.sort((a,b)=>b.p-a.p)
+  for(const v of pool.weak.filter(x=>x.k==='again').sort((a,b)=>Number(['wait','instant'].includes(b.e.step))-Number(['wait','instant'].includes(a.e.step))))take('weak',v.w)
+  const reserve=Math.max(0,s.dailyQuota-state.words.filter(w=>w.createdAt===d).length)
+  let seats=Math.max(0,s.goal-done.size-reserve)
+  const pressure=hist.net>0||hist.days.some(x=>x.seconds>s.minutes*60||x.events.length*2>s.ops)
+  if(pressure)seats=Math.min(seats,Math.max(3,Math.floor(s.ops/2)-day.events.length-taken.size-reserve-6))
+  if(day.seconds>=s.minutes*60||day.events.length*2>=s.ops)seats=0
+  const used=new Set(day.events.map(e=>e.slot))
+  // Rotate a protected seat across the two subqueues sharing each cap.
+  for(const [key,sub] of [['longterm','catchup'],['backlog','verify']]){
+    const q=pool[key],turn=(Math.floor(Date.parse(d)/86400000)+day.events.filter(x=>x.slot===key).length)%2
+    const i=q.findIndex(v=>(v.k===sub)===!!turn&&!taken.has(v.w.id))
+    if(i>0)q.unshift(...q.splice(i,1))
+  }
+  function fill(k,n){
+    const q=pool[k]
+    while(seats&&limits[k]>0&&q.length&&n>0){
+      const v=q.shift()
+      if(v.k==='again'||!take(k,v.w))continue
+      limits[k]--;seats--;n--
+    }
+  }
+  const order=['weak','backlog','longterm']
+  const start=Math.floor(Date.parse(d)/86400000)%3
+  for(let i=0;i<3;i++){let k=order[(i+start)%3];if(!used.has(k))fill(k,1)}
+  fill('weak',999)
+  while(seats>0){let before=seats;fill('backlog',1);fill('longterm',1);if(seats===before)break}
+  return list
+}
+
+function settle(w,r,hint,uid,mode,d=todayStr(),now=Date.now()){
+  const day=dayData(d),s=state.settings,id=w.id
+  if(day.events.some(x=>x.uid===uid))return
+  let e=getWrongEntry(id)
+  const from=lane(e),before=e?.step||'',t=normalTask(w,d),bad=['Hard','Again'].includes(r)
+  const special=from==='again'&&['instant','wait'].includes(before)
+  const due=from&&ready(e,d,now),base=t[1]<=d&&!special
+  const tasks=[...(base?[t[0]]:[]),...(due?[from]:[])]
+  const ev={uid,id,r,from,before,tasks,mode,slot:mode,delta:0,flags:[],at:now}
+  if(from==='again'&&mode==='weak'||special)ev.slot=''
+  if(mode==='wrong')ev.slot=from==='again'?'':group(from)
+  if(!tasks.length&&mode!=='batch')return
+  if(base)advance(w,t,r,d)
+  w.lastFinalRating=r;w.lastReviewDate=d
+  const flag=x=>ev.flags.push(x)
+  function schedule(step,n,credit=0){
+    Object.assign(e,{step,credit,againRecovery:!['hard','verify'].includes(step),masteryStreak:credit,recoveryStage:credit,nextReviewDate:addDays(d,n),sameDayRetestAt:step==='wait'?now+600000:0})
+  }
+  function exit(){
+    if(from==='weak'||from==='again'){ev.delta=-1;flag('退出');if(from==='again')flag('专项解除')}
+    else flag('历史退出')
+    state.wrongBook=state.wrongBook.filter(x=>x.wordId!==id)
+    e=null
+  }
+  if(due&&e.nextReviewDate<d)flag('顺延')
+  if(due&&from==='verify')flag(bad?'复核失败':'复核成功')
+  if(bad){
+    if(!['weak','again'].includes(from)){
+      ev.delta=1;flag(w.wasWeak?'重入':'首次观测进入');w.wasWeak=true
+      if(from)flag('历史转入')
+    }
+    e=ensureWrongEntry(id,'recent')
+    e.failures=(e.failures||0)+1
+    if(r==='Again'){
+      if(e.lastErrorDate!==d){e.lastErrorDate=d;e.errorCount++;w.totalErrorCount++}
+      if(from==='weak')flag('Hard转Again')
+      flag('重置');schedule('instant',0)
+    }else{
+      if(e.lastWeakDate!==d){e.lastWeakDate=d;e.weakCount++;w.weakCount++}
+      if(e.credit)flag('退级')
+      if(from==='again'){
+        if(special)schedule(before,0)
+        else schedule('chain',1,Math.max(0,e.credit-1))
+      }else schedule('hard',hint?s.hintDays:s.hardDays)
+    }
+    e.recoverySuccessDate=''
+  }else if(due){
+    flag('推进')
+    if(from==='backlog'){
+      if(r==='Easy')exit()
+      else {e.source='verify';schedule('verify',s.legacyDays)}
+    }else if(from==='verify')exit()
+    else if(from==='weak'){
+      if(e.credit>=1)exit()
+      else schedule('hard',s.verifyDays,1)
+    }else if(before==='instant')schedule('wait',0)
+    else if(before==='wait')schedule('chain',1)
+    else if(before==='final')exit()
+    else {
+      let n=e.credit||0
+      if(n&&e.nextReviewDate<d){flag('中断重置');n=0}
+      if(++n>=s.chain)schedule('final',s.verifyDays,n)
+      else schedule('chain',1,n)
+    }
+    if(e)e.recoverySuccessDate=d
+  }
+  if(e&&(bad||due)){e.lastReviewDate=d;e.lastResult=r}
+  ev.to=lane(e);ev.after=e?.step||'';ev.next=normalTask(w,d)[0]
+  day.events.push(ev)
+  return ev
+}
+function scorePair(session,item,result,wrong){
+  const w=state.words.find(x=>x.id===item.id),log=state.logs[0]
+  log.wordId=item.id;log.date=todayStr()
+  if(log.usedHint)w.hintUseCount++
+  if(session.phase===1){result.firstLog=log.id;return}
+  if(!result.phase1)throw Error('缺少第一方向，请重新开始')
+  log.pair=result.firstLog
+  log.spelling=!session.forcedAgain&&log.rating==='Again'&&!!log.inputValue
+  const mode=wrong?'wrong':reviewContext.type==='batch'?'batch':normalReviewMode
+  const ev=settle(w,worseRating(result.phase1,result.phase2),result.hint1||result.hint2,result.firstLog||log.id,mode)
+  log.addedToWrongBook=ev?.delta===1
+  if(ev){ev.a=result.phase1;ev.b=result.phase2;ev.spelling=log.spelling;ev.giveUp=!!(result.forced1||result.forced2)}
+  dayData().after=inventory(todayStr(),Date.now())
+}
+function stageText(e){
+  const label={hard:'Hard',instant:'即时补救',wait:'十分钟复测',chain:'连续恢复',final:'最终复核',verify:'历史复核'}
+  return (label[e.step]||'历史积压')+(e.step==='chain'?' '+e.credit+'/'+state.settings.chain:e.step==='hard'?' '+e.credit+'/2':'')
+}
+function retainSessions(key,session){
+  const ids=new Set(session?.queueIds||[])
+  for(const [k,saved] of Object.entries(state.sessions)){
+    if(k===key||saved.sessionDate!==todayStr()||saved.queueIds.some(id=>ids.has(id)))delete state.sessions[k]
+  }
+}
+function allowedWrong(){
+  const p=plan(),busy=new Set()
+  for(const key of ['today:weak','today:backlog']){
+    const session=state.sessions[key]
+    if(session?.sessionDate===todayStr()&&Object.keys(session.roundRatings||{}).length)
+      session.queueIds.forEach(id=>busy.add(id))
+  }
+  return [...p.weak,...p.backlog].filter(w=>!busy.has(w.id))
+}
+function finished(k,d=todayStr()){
+  return new Set((state.days[d]?.events||[]).filter(x=>x.tasks.some(y=>group(y)===k)).map(x=>x.id))
+}
+
+const titles={due:'正常',weak:'普通薄弱',again:'Again',verify:'历史复核',backlog:'历史积压',catchup:'历史补习',longterm:'长期巩固'}
+function hintGood(box,fn){
+ const b=document.createElement('button');b.className='btn good';b.textContent='Good';b.onclick=()=>fn('Good')
+ box.querySelector('.button-row').prepend(b)
+}
+function renderPrefs(){
+ const box=document.getElementById('prefs')
+ box.innerHTML=Object.entries(knobs).map(([k,[v,label]])=>'<label>'+label+'<input id="pref-'+k+'" type="number" min="1" max="9999" value="'+bounded(state.settings[k],v,1,9999)+'"></label>').join('')+'<p class="small">目标为软预算，不截断新词、正常到期或 Again。恢复参数只影响后续排期。限额 0 仅暂停单独释放。</p>'
+}
+let touched=0
+function tick(now=Date.now()){
+ const active=document.visibilityState==='visible'&&document.querySelector('#review.active,#wrongbook.active,#add.active')
+ const elapsed=now-touched
+ if(active&&touched&&elapsed>0&&elapsed<=60000&&formatDate(new Date(touched))===todayStr())dayData().seconds+=elapsed/1000
+ touched=active?now:0
+}
+for(const name of ['pointerdown','keydown','input'])document.addEventListener(name,()=>tick(),true)
+document.addEventListener('visibilitychange',()=>{touched=0;if(!document.hidden&&!appLocked&&!reviewSubmitting&&state.days)renderDashboard()})
+function percent(n,d){return d?(100*n/d).toFixed(1)+'%':'—'}
+function uniq(a){return new Set(a.map(x=>x.id)).size}
+function ratingLine(a){
+ const without=a.filter(x=>x.usedHint===false)
+ return ['Easy','Good','Hard','Again','提示'].map(r=>{
+  let n=a.filter(x=>r==='提示'?x.usedHint:x.rating===r).length
+  return r+' '+n+' ('+percent(n,a.length)+')'
+ }).join(' · ')+'；无提示成功 '+percent(without.filter(x=>['Good','Easy'].includes(x.rating)).length,without.length)+' / '+without.length+' 次无提示；拼错 '+(a.some(x=>x.date)?a.filter(x=>x.spelling).length:'—')
+}
+function suggest(d){
+ const {days,net,events}=trend(d),s=state.settings
+ if(days.length<7||events.length<70)return '需最近 7 个完整自然日均有观测且合计 ≥70 轮，暂不建议改参数。'
+ const avg=events.length*2/7,over=avg>s.ops||days.reduce((a,x)=>a+x.seconds,0)>420*s.minutes
+ const k=over?(s.backlogDailyLimit>1?'backlogDailyLimit':'weakDailyLimit'):net>0?'weakDailyLimit':s.longTermDailyLimit===0?'longTermDailyLimit':'backlogDailyLimit'
+ const v=s[k],n=over?Math.max(1,v-2):Math.min(999,v+2)
+ const why='近七日净变化 '+net+'，日均完整轮对应 '+avg.toFixed(1)+' 次操作；'
+ if(over&&v<=1)return why+'负担偏高，先保留最低名额并观察。'
+ return why+({weakDailyLimit:'普通薄弱',backlogDailyLimit:'历史积压',longTermDailyLimit:'长期巩固'})[k]+'名额 '+v+' → '+n+'；'+(over?'负担超目标':net>0?'薄弱增长，优先恢复':'有余量，试消化积压')+'，名额变化约 '+2*(n-v)+' 次基础操作/日，受总目标与重测影响。请到设置手动确认。'
+}
+function reportLink(){
+ const box=document.getElementById('dailyReport'),d=todayStr(),j=dayData(d),p=plan(),s=state.settings
+ j.after=inventory(d,Date.now());j.size=state.words.length
+ const pending=Object.values(p).flat().length
+ const missed=state.wrongBook.filter(e=>e.step==='chain'&&e.credit&&e.nextReviewDate<d).length
+ const ops=state.logs.filter(x=>x.date===d||!x.date&&getLogDateStr(x)===d).length
+ box.innerHTML='<strong>学习报告 · '+d+'</strong><p>完成双向 '+uniq(j.events)+' 词 · '+j.events.length+' 轮，待做 '+pending+' 词<br>操作 '+ops+'/'+s.ops+' · 有效约 '+Math.round(j.seconds/60)+'/'+s.minutes+' 分钟</p>'+(missed?'<p>连续恢复中断 '+missed+' 词，任务保留，成功后从第 1 天重计。</p>':'')+(ops>=s.ops||j.seconds>=60*s.minutes||uniq(j.events)+pending>s.goal?'<p>已达预警或预计超过目标；必要任务保留。</p>':'')+'<p class="small">'+suggest(d)+'</p><details><summary>任务、评分与趋势</summary><div class="small"></div></details>'
+ const details=box.querySelector('details')
+ const key=p.weak.some(w=>['instant','wait'].includes(getWrongEntry(w.id)?.step))?'weak':['due','weak','backlog','longterm'].find(k=>p[k].length)
+ if(key){
+   const go=document.createElement('button')
+   go.className='btn primary';go.textContent='继续 · '+getReviewModeLabel(key)
+   go.onclick=()=>document.getElementById(({due:'openDueTaskBtn',weak:'openWeakTaskBtn',longterm:'openLongTermTaskBtn',backlog:'openBacklogTaskBtn'})[key]).click()
+   box.prepend(go)
+ }
+ details.ontoggle=()=>{if(details.open)draw(details.querySelector('div'),d,p,7)}
+}
+function draw(box,d,p,n){
+ const j=dayData(d),es=j.events,h=state.repair,logs=new Map(),start=addDays(d,1-n)
+ for(const l of state.logs){const x=l.date||getLogDateStr(l);if(x>=start&&x<=d){if(!logs.has(x))logs.set(x,[]);logs.get(x).push(l)}}
+ const out=[],line=x=>out.push('<p>'+escapeHtml(String(x))+'</p>')
+ line('今日新增（按录入日期） '+state.words.filter(x=>x.createdAt===d).length+'；即时 '+es.filter(x=>x.before==='instant').length+'，间隔重测 '+es.filter(x=>x.before==='wait').length+'；合并节省 '+es.filter(x=>x.tasks.length>1).length+' 轮。未做任务顺延，限额 0 暂停单独释放。')
+ for(const k of lanes){
+  const a=j.after[k],done=es.filter(x=>x.tasks.includes(k)),left=Object.values(p).flat().filter(w=>{const e=getWrongEntry(w.id),t=normalTask(w,d);return lane(e)===k&&isRecoveryDue(e)||t[0]===k&&t[1]<=d}).length
+  const enter=es.filter(x=>x.to===k&&x.from!==k||x.next===k&&x.tasks.some(t=>['due','longterm','catchup'].includes(t)&&t!==k)).length
+  const transfer=done.filter(x=>['due','longterm','catchup'].includes(k)?x.next!==k:x.to&&x.to!==k).length
+  line(titles[k]+' '+j.before[k].total+' → '+a.total+'；今日到期/逾期/未来 '+[a.due,a.late,a.future].join('/')+'；计划/完成/余 '+[done.length+left,done.length,left].join('/')+'；转入 '+enter+'，转出 '+transfer+'，成功离队 '+done.filter(x=>x.from===k&&!x.to).length)
+ }
+ const flags=es.flatMap(x=>x.flags)
+ line([...new Set(flags)].map(f=>f+' '+flags.filter(x=>x===f).length).join(' · ')||'今日暂无恢复事件')
+ const levels={}
+ for(const e of state.wrongBook.filter(e=>e.source==='recent')){let k=e.step+':'+e.credit;levels[k]=(levels[k]||0)+1}
+ line('恢复分布（阶段:成功数） '+Object.entries(levels).map(([k,v])=>k+' ×'+v).join('，'))
+ const tomorrow=addDays(d,1)
+ line('明日新到期（不含顺延和未来录入）：正常 '+state.words.filter(w=>normalTask(w,tomorrow)[1]===tomorrow&&normalTask(w,tomorrow)[0]==='due').length+'，恢复与历史 '+state.wrongBook.filter(e=>e.active&&e.nextReviewDate===tomorrow).length)
+ const events=Object.entries(state.days).filter(([x])=>x>=start&&x<=d).flatMap(([,a])=>a.events)
+ const recovery=events.filter(x=>x.tasks.some(t=>['weak','again'].includes(t))),bad=x=>['Hard','Again'].includes(x)
+ const failures=recovery.filter(x=>bad(x.r))
+ line(n+' 日新机制：恢复 '+recovery.length+' 轮，成功 '+percent(recovery.length-failures.length,recovery.length)+'，失败 '+percent(failures.length,recovery.length)+'；重入 '+uniq(events.filter(x=>x.flags.includes('重入')))+' 词。')
+ line('双向均困难 '+events.filter(x=>bad(x.a)&&bad(x.b)).length+' 轮；拼错/主动放弃造成进入 '+[events.filter(x=>x.spelling&&x.delta===1).length,events.filter(x=>x.giveUp&&x.delta===1).length].join('/')+'（可重合）')
+ out.push('<div>'+[1,7,30,90,180].map(i=>'<button class="btn small-btn" data-span="'+i+'">'+i+'日</button>').join(' ')+'</div>')
+ line('按入口和方向，分母为该组操作数。旧日志仅按词面估计去重，历史耗时、流转及拼错不可回推；— 为缺失。')
+ const groups=new Map()
+ for(const a of logs.values())for(const l of a){let k=(l.source||'未知')+' '+(l.pass||'未知');if(!groups.has(k))groups.set(k,[]);groups.get(k).push(l)}
+ for(const [k,a] of groups)line(k+' / '+a.length+'：'+ratingLine(a))
+ for(let x=d;x>=start;x=addDays(x,-1)){
+  const a=state.days[x],l=logs.get(x)||[],b=a?.after
+  if(!a&&!l.length)continue
+  let desc=x+' · '+new Set(l.map(t=>t.wordId||t.word)).size+' 词 / '+l.length+' 次；'
+  if(b){
+   const weak=b.weak.total+b.again.total,ins=a.events.filter(t=>t.delta===1),ex=a.events.filter(t=>t.delta===-1)
+   desc+='词库 '+a.size+' 薄弱 '+weak+' ('+percent(weak,a.size)+')；入/出事件 '+ins.length+'/'+ex.length+'，去重入/出 '+uniq(ins)+'/'+uniq(ex)+'，净 '+(ins.length-ex.length)+'；历史 '+b.backlog.total+' 长期逾期 '+b.longterm.late+'；恢复失败/重置 '+a.events.filter(t=>t.from&&bad(t.r)).length+'/'+a.events.filter(t=>t.flags.some(f=>f.includes('重置'))).length+'；'+Math.round(a.seconds/60)+' 分钟'
+  }else desc+='队列、耗时 —'
+  if(b)desc+='；新增 '+state.words.filter(w=>w.createdAt===x).length+'，双向 '+a.events.length+' 轮，合并 '+a.events.filter(e=>e.tasks.length>1).length+'，即时/间隔 '+a.events.filter(e=>e.before==='instant').length+'/'+a.events.filter(e=>e.before==='wait').length
+  line(desc);line(ratingLine(l))
+ }
+ line('迁移时：词/错词/日志 '+[h.words,h.records,h.logs].join('/')+'；异常日期 '+h.badDates+'，遗漏 '+h.missing+'，阶段映射 '+h.stages+'，补习池 '+h.queued+'；当前无日期计划 '+state.words.filter(w=>!validDay(normalTask(w,d)[1])).length)
+ box.innerHTML=out.join('')
+ box.querySelectorAll('[data-span]').forEach(b=>b.onclick=()=>draw(box,d,p,+b.dataset.span))
+ if(/^before-schema8-[a-f0-9]+$/.test(state.originalKey)){
+ const b=document.createElement('button');b.className='btn';b.textContent='下载升级前原始数据';b.onclick=async()=>{const raw=await dbGetFrom(STORE_META,state.originalKey);if(raw)downloadJSONFile(raw,'before-schema8.json');else showToast('请使用原设备备份')};box.append(b)}
 }
 
 (async function init() {
@@ -4048,7 +4092,7 @@ async function registerSW() {
     dbOpenError = error;
   }
   await cleanupLegacyPronunciationCaches();
-  const loaded = await loadState();
+  const loaded = await loadState().catch(e=>{setFatalDataError('初始化停止：'+e.message);return false});
   selectedDate = todayStr();
   calendarCursor = new Date();
   if (!loaded) {

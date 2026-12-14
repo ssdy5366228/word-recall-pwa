@@ -1,73 +1,34 @@
-const CACHE_NAME = 'word-recall-pwa-6.1.0-beta.4';
-const AUDIO_CACHE_PREFIX = 'word-recall-pronunciation-';
-const ASSETS = [
-  './',
-  './index.html',
-  './index.html?v=6.1.0-beta.4',
-  './styles.css?v=6.1.0-beta.4',
-  './app.js?v=6.1.0-beta.4',
-  './manifest.webmanifest?v=6.1.0-beta.4',
-  './icon-180.png?v=6.1.0-beta.4',
-  './icon-512.png?v=6.1.0-beta.4'
-];
-
-self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS)).then(() => self.skipWaiting()));
-});
-
-self.addEventListener('activate', event => {
-  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE_NAME && !key.startsWith(AUDIO_CACHE_PREFIX)).map(key => caches.delete(key)))).then(() => self.clients.claim()));
-});
-
-self.addEventListener('fetch', event => {
-  if (event.request.method !== 'GET') return;
-  const url = new URL(event.request.url);
-
-  if (event.request.mode === 'navigate') {
-    event.respondWith(
-      fetch(event.request)
-        .then(response => {
-          const cloned = response.clone();
-          caches.open(CACHE_NAME).then(cache => cache.put('./index.html', cloned));
-          return response;
-        })
-        .catch(() => caches.match('./index.html'))
-    );
-    return;
-  }
-
-  if (url.origin === self.location.origin && url.pathname.includes('/audio/')) {
-    // Pronunciation files may be added to GitHub Pages after the app release.
-    // Use network-first, cache only successful responses, and fall back to a
-    // previously cached MP3 when offline. Never persist 404 responses.
-    event.respondWith(
-      caches.match(event.request).then(cached =>
-        fetch(event.request)
-          .then(response => {
-            if (response.ok) {
-              const cloned = response.clone();
-              caches.open(CACHE_NAME).then(cache => cache.put(event.request, cloned));
-            }
-            return response.ok ? response : (cached || response);
-          })
-          .catch(() => cached || Response.error())
-      )
-    );
-    return;
-  }
-
-  if (url.origin === self.location.origin) {
-    event.respondWith(
-      caches.match(event.request).then(cached => {
-        const networkFetch = fetch(event.request)
-          .then(response => {
-            const cloned = response.clone();
-            caches.open(CACHE_NAME).then(cache => cache.put(event.request, cloned));
-            return response;
-          })
-          .catch(() => cached);
-        return cached || networkFetch;
-      })
-    );
-  }
-});
+const version='6.2.0-beta.1',key='word-recall-pwa-'+version
+const root=new URL('./',self.location.href)
+const assets=['index.html','app.js','manifest.webmanifest','styles.css','icon-180.png','icon-512.png']
+const path=f=>new URL(f+'?v='+version,root).href
+self.addEventListener('install',event=>event.waitUntil((async()=>{
+ const cache=await caches.open(key)
+ const rows=await Promise.all(assets.map(async f=>{
+   const res=await fetch(path(f),{cache:'reload'})
+   if(!res.ok||assets.indexOf(f)<3&&!(await res.clone().text()).includes(version))throw Error('release incomplete')
+   return [path(f),res]
+ }))
+ await Promise.all(rows.map(([url,res])=>cache.put(url,res)))
+ await self.skipWaiting()
+})()))
+self.addEventListener('activate',event=>event.waitUntil((async()=>{
+ for(const name of await caches.keys())if(name.startsWith('word-recall-pwa-')&&name!==key)await caches.delete(name)
+ await self.clients.claim()
+})()))
+self.addEventListener('fetch',event=>{
+ const req=event.request,url=new URL(req.url)
+ if(req.method!=='GET'||!req.url.startsWith(root.href))return
+ const f=url.pathname.slice(root.pathname.length)
+ if(req.mode==='navigate'&&(f===''||f==='index.html')){
+   event.respondWith(caches.open(key).then(c=>c.match(path('index.html'))).then(r=>r||fetch(req)))
+ }else if(assets.includes(f)&&url.searchParams.get('v')===version){
+   event.respondWith(caches.open(key).then(c=>c.match(path(f))).then(r=>r||fetch(req)))
+ }else if(f.startsWith('audio/')){
+   event.respondWith((async()=>{
+     const c=await caches.open('word-recall-static-audio')
+     try{const r=await fetch(req);if(r.status===200)await c.put(req,r.clone()).catch(()=>{});if(r.ok)return r;return await c.match(req)||r}
+     catch{return await c.match(req)||Response.error()}
+   })())
+ }
+})
