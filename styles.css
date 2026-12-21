@@ -298,4 +298,26 @@ textarea { min-height: 96px; resize: vertical; }
 .fatal-title { font-size: 22px; font-weight: 800; color: #b91c1c; }
 .fatal-panel p { line-height: 1.7; }
 
+#budgetPanel,.wr-clock,.wr-retests,.wr-tools,#groupsBody { font-size:14px; line-height:1.65; overflow-wrap:anywhere }
+#budgetPanel { padding:12px 0; border-bottom:1px solid #dbe3ef }
+#budgetPanel p { margin:6px 0 }
+#resumePanel,.wr-clock,.wr-tools { margin:8px 0 }
+.wr-clock { padding:6px 10px; border-radius:12px; background:#edf4ff }
+.wr-retests:not([hidden]) { margin:6px 0; background:#fff8e9; padding:8px; color:#7c481c }
+#resumePanel button,.wr-retests button,.wr-tools button,#budgetPanel button,#dailyReport button { margin:3px; white-space:normal }
+.wr-tools summary,#groupsEditor summary,#dailyReport summary { cursor:pointer;color:#204eac; padding:9px 0 }
+#groupsBody fieldset { min-width:0;border-radius:10px;border:1px solid #c7d6f4 }
+#groupsBody input[type=checkbox],#hintHard { width:auto;margin-left:10px }
+.wr-tools select { width:100%; max-width:100% }
+#dailyReport { overflow-wrap:anywhere }
+/* Avoid flashing a banner for fast saves; inert also blocks accidental taps. */
+body[aria-busy="true"]::after {
+  content:"保存中，请稍候…";position:fixed;top:calc(12px + env(safe-area-inset-top));
+  left:50%;transform:translateX(-50%);z-index:10000;pointer-events:none;
+  white-space:nowrap;background:#17315a;color:white;font-size:14px;
+  padding:8px 14px;border-radius:16px;opacity:0;animation:wrSaving .1s .35s forwards;
+}
+@keyframes wrSaving { to { opacity:1 } }
+
+
 .task-card{width:100%;text-align:left;border:1px solid #dbe3ef;font:inherit;cursor:pointer}.task-card:active{transform:scale(.99)}

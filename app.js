@@ -1,6 +1,6 @@
-const APP_VERSION = 'v6.2.0-beta.1';
-const APP_VERSION_NUMBER = '6.2.0-beta.1';
-const SCHEMA_VERSION = 8;
+const APP_VERSION = 'v6.3.0-beta.2';
+const APP_VERSION_NUMBER = '6.3.0-beta.2';
+const SCHEMA_VERSION = 9;
 const DB_NAME = 'word_recall_pwa_db';
 const DB_VERSION = 7;
 const STORE_APP = 'app';
@@ -166,18 +166,6 @@ function dbDeleteFrom(storeName, key) {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('IndexedDB 删除失败'));
     tx.onabort = () => reject(tx.error || new Error('IndexedDB 删除事务中止'));
-  });
-}
-
-function dbWriteCurrentAndMeta(envelope, meta) {
-  return new Promise((resolve, reject) => {
-    if (!db) return reject(new Error('IndexedDB 未打开'));
-    const tx = db.transaction([STORE_CURRENT, STORE_META], 'readwrite');
-    tx.objectStore(STORE_CURRENT).put(envelope, CURRENT_STATE_KEY);
-    tx.objectStore(STORE_META).put(meta, META_KEY);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error || new Error('IndexedDB 双写失败'));
-    tx.onabort = () => reject(tx.error || new Error('IndexedDB 双写事务中止'));
   });
 }
 
@@ -354,7 +342,7 @@ async function persistPreparedState(prepared, options = {}) {
     results.errors.push(`IndexedDB：${dbOpenError?.message || '不可用'}`);
     storageHealth.indexedDB = 'error';
   }
-
+  if(!results.indexedDB)throw Error(results.errors.join('；')+'。未提交，可导出备份。')
   try {
     localSetJSON(LS_STATE_KEY, envelope);
     localSetJSON(LS_META_KEY, metadata);
@@ -365,23 +353,12 @@ async function persistPreparedState(prepared, options = {}) {
     storageHealth.localStorage = 'error';
   }
 
-  if (!results.indexedDB) {
-    try {
-      db?.close();
-      db = await openDB();
-      await dbWriteCurrentAndMeta(envelope, metadata);
-      results.indexedDB = true;
-      storageHealth.indexedDB = 'ok';
-    } catch (error) {
-      results.errors.push('IndexedDB 重连失败：' + (error?.message || error));
-    }
+  if(!options.checkpoint){
+    // A pagehide/input journal can advance while IndexedDB commits. Keep only
+    // that UI evidence for the next checkpoint, never an old library or log.
+    const keepDraft=checkpointDirty&&!options.allowLargeDecrease&&!reviewSubmitting
+    state=keepDraft?{...prepared,sessions:state.sessions}:prepared
   }
-  if (!results.indexedDB && !results.localStorage) {
-    appLocked = true;
-    throw new Error(`所有本地存储均保存失败。${results.errors.join('；')}`);
-  }
-
-  state = prepared;
   currentRevision = revision;
   lastKnownMeta = metadata;
   setInitializedFlag();
@@ -502,6 +479,9 @@ function downloadJSONFile(payload, filename) {
 }
 
 async function restoreSnapshot(id) {
+  return withWriter(owner=>restoreOwnedSnapshot(id,owner))
+}
+async function restoreOwnedSnapshot(id,owner) {
   const snapshot = await getSnapshotById(id);
   if (!snapshot) throw new Error('未找到该快照');
   const shape = validateRawStateShape(snapshot.state);
@@ -509,8 +489,8 @@ async function restoreSnapshot(id) {
   const prepared = sanitizeImportedState(snapshot.state);
   if (prepared.words.length === 0 && !confirm('警告：这是0词快照，恢复将清空当前词库。仍要继续吗？')) throw new Error('已取消空快照恢复');
   if (snapshot.checksum && snapshot.checksum !== checksumState(prepared) && snapshot.checksum !== fnv1a(JSON.stringify(snapshot.state))) throw new Error('快照校验失败');
-  if(snapshot.state.schema!==8)prepared.originalKey=await protectOriginal(snapshot.state);if(!await createSnapshot('restore-before',state))throw Error('快照写入失败，未恢复');
-  await saveState(prepared, { allowLargeDecrease: true, skipDailySnapshot: true });
+  if(snapshot.state.schema!==9)prepared.originalKey=await protectOriginal(snapshot.state);if(!await createSnapshot('restore-before',state))throw Error('快照写入失败，未恢复');
+  await saveState(prepared, { owner, allowLargeDecrease: true, skipDailySnapshot: true });
   resetNormalReviewSession();
   resetWrongBookSession();
   reviewContext = { type: 'today', sourceDate: null };
@@ -549,13 +529,16 @@ function bindFatalRecoveryEvents() {
     const file = event.target.files?.[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text());checkFile(parsed);
-      const raw = parsed?.state && parsed?.metadata ? parsed.state : parsed;
-      const shape = validateRawStateShape(raw);
-      if (!shape.ok) throw new Error(shape.error);
-      const prepared = sanitizeImportedState(raw);
-      if(raw.schema!==8)prepared.originalKey=await protectOriginal(raw);await createSnapshot('fatal-import-before', state);
-      await persistPreparedState(prepared, { allowLargeDecrease: true, migratedFrom: 'fatal-backup-import', migrationTime: new Date().toISOString() });
+      await withWriter(async owner=>{
+        const parsed = JSON.parse((await file.text()).replace(/^\uFEFF/,''));checkFile(parsed);
+        const raw = parsed?.state && parsed?.metadata ? parsed.state : parsed;
+        const shape = validateRawStateShape(raw);
+        if (!shape.ok) throw new Error(shape.error);
+        const prepared = sanitizeImportedState(raw);
+        if(raw.schema!==9)prepared.originalKey=await protectOriginal(raw);
+        await createSnapshot('fatal-import-before',state);
+        await saveState(prepared, { owner, skipDailySnapshot:true, allowLargeDecrease: true, migratedFrom: 'fatal-backup-import', migrationTime: new Date().toISOString() });
+      })
       location.reload();
     } catch (error) {
       document.getElementById('fatalRecoveryStatus').textContent = `恢复失败：${error?.message || error}`;
@@ -1634,12 +1617,6 @@ function remapStageIndex(oldIntervals, newIntervals, oldStageIndex) {
   return bestIndex;
 }
 
-function looksLikeMojibake(text) {
-  const s = String(text || '');
-  if (!s) return false;
-  return /�/.test(s) || /(?:Ã.|Â.|å.|ä.|ç.|æ.|é.|è.|ö.|ü)/.test(s);
-}
-
 function ensureLongIntervals(values) {
   const cleaned = [...new Set((values || []).map(Number).filter(n => Number.isInteger(n) && n <= 36500 && n >= 0))].sort((a, b) => a - b);
   if (!cleaned.includes(0)) cleaned.unshift(0);
@@ -1682,6 +1659,7 @@ function normalizeSettings(rawSettings = {}) {
 }
 
 function sanitizeImportedState(parsed) {
+  if(parsed?.schema!=null&&Number(parsed.schema)>=8)return qualify(parsed);
   const raw = parsed || {};
   const settings = normalizeSettings(raw.settings || {});
   const words = Array.isArray(raw.words) ? raw.words.map(word => normalizeWord(word)) : [];
@@ -1810,7 +1788,7 @@ function getCoreDueInfo(w,d=todayStr()){const [k,date,interval]=normalTask(w,d);
 function getNormalQueueGroups(d=todayStr()){const coreDue=[],longTermDue=[];for(const w of state.words){const [k,date]=normalTask(w,d);if(date<=d)(k==='due'?coreDue:longTermDue).push(w)}return {coreDue,longTermDue}}
 
 function getTodayDueWords(targetDate = todayStr()) {
-  return getNormalQueueGroups(targetDate).coreDue;
+  return plan(targetDate).due;
 }
 
 
@@ -1961,6 +1939,8 @@ async function loadState() {
     || diagnostics.local.currentValidation && diagnostics.local.currentValidation !== 'ok'
     || diagnostics.indexedDB.currentValidation && diagnostics.indexedDB.currentValidation !== 'ok';
 
+  expectedStamp=stamp(idbMeta);
+  if(!db||diagnostics.indexedDB.metaStatus==='read_error'){if(candidates.length)state=candidates.sort(compareCandidates)[0].state;setFatalDataError('存储未就绪，已停止写入。请先导出诊断及数据。');return false}
   if (!candidates.length) {
     if (!initializedBefore && !currentHasError) {
       const fresh = sanitizeImportedState(cloneValue(defaultState));
@@ -1990,12 +1970,17 @@ async function loadState() {
     return false;
   }
 
+  if(strongestMeta.revision>selected.metadata.revision){setFatalDataError('较新修订无法验证，不自动回退');return false}
   state = selected.state;
   currentRevision = Number(selected.metadata.revision || 0);
   lastKnownMeta = { ...selected.metadata, ...strongestMeta };
   setInitializedFlag();
 
-  const isMigration=selected.rawState.schema!==8,isVersionUpgrade=selected.metadata.appVersion!==APP_VERSION_NUMBER;
+  const isMigration=selected.rawState.schema!==9,isVersionUpgrade=selected.metadata.appVersion!==APP_VERSION_NUMBER;
+  // A same-tab upgrade changes the revision. Read the matching UI-only draft
+  // before advancing it; the unmodified on-disk state is still protected below.
+  if(isVersionUpgrade&&!isMigration)restoreCheckpoint()
+  if(isMigration&&state.originalKey)state.legacyOriginalKey=state.originalKey;
   if(isMigration||isVersionUpgrade){
     try{state.originalKey=await protectOriginal(selected.rawState)}catch(e){setFatalDataError('升级前备份失败：'+e.message);return false}
 
@@ -2018,17 +2003,38 @@ async function loadState() {
 }
 
 async function saveState(nextState = state, options = {}) {
+  if(!options.checkpoint&&!options.owner){
+    return withWriter(owner=>saveState(nextState,{...options,owner}))
+  }
+  if(options.checkpoint){
+    if(activeWriter||nextState!==state)throw Error(retryWrite)
+  }else if(options.owner!==activeWriter)throw Error(retryWrite)
+  const generation=foregroundGeneration
+  const pending=checkpointDirty
+  if(!options.checkpoint){clearTimeout(checkpointTimer);checkpointDirty=false}
   const immutableInput = cloneValue(nextState);
+  const before=options.beforeState||(options.checkpoint?immutableInput:state)
   const task = async () => {
+    if(generation!==foregroundGeneration)throw Error('数据已有更新，本次未写入，请重试')
     const prepared = sanitizeImportedState(immutableInput);
     if (!options.skipDailySnapshot && lastKnownMeta?.lastDailySnapshotDate !== todayStr()) {
-      await createSnapshot('daily-first-save', state);
+      await createSnapshot('daily-first-save', before);
       options = { ...options, lastDailySnapshotDate: todayStr() };
     }
     if(options.snapshotReason && !await createSnapshot(options.snapshotReason,state))throw Error('操作前快照失败，已停止');
-    return persistPreparedState(prepared, options);
+    const result=await persistPreparedState(prepared, options);
+    if(!options.checkpoint)foregroundGeneration++
+    return result
   };
-  saveQueue = saveQueue.catch(() => undefined).then(task);
+  saveQueue=saveQueue.catch(()=>undefined).then(async()=>{
+    writing=true
+    try{return await task()}
+    catch(error){if(pending)checkpointDirty=true;throw error}
+    finally{
+      writing=false
+      if(checkpointDirty&&!reviewSubmitting&&!activeWriter)requestCheckpoint()
+    }
+  });
   return saveQueue;
 }
 
@@ -2037,6 +2043,7 @@ function setReviewControlsDisabled(disabled) {
   const selectors = [
     '#hintBtn', '#showAnswerBtn', '#giveUpBtn', '#skipBtn', '#reviewSpeakBtn',
     '#ratingWrap button', '#wrongbookReviewBox button', '#wrongbookReviewBox input',
+    '[data-cover-control] input','#reviewInputEnglish','.wr-tools button','.bottom-nav button',
   ];
   document.querySelectorAll(selectors.join(',')).forEach(element => {
     element.disabled = Boolean(disabled);
@@ -2045,7 +2052,14 @@ function setReviewControlsDisabled(disabled) {
 
 async function runReviewSubmission(kind, operation) {
   if (reviewSubmitting || appLocked) return;
-  const running=kind==='normal'?reviewSession:wrongBookSession;if(!running||running.sessionDate!==todayStr()){reviewSession=wrongBookSession=null;renderAll();showToast('已跨日，任务顺延，请重新进入');return}
+  if(activeWriter)return showToast(retryWrite);
+  const running=kind==='normal'?reviewSession:wrongBookSession;
+  if(!running||running.completed||running.roundCompleted||!getSessionBatch(running).item)return;
+  return withWriter(owner=>submitOwnedReview(kind,operation,owner))
+}
+
+async function submitOwnedReview(kind,operation,owner){
+  wrTimerFlush();
   reviewSubmitting = true;
   let committed=false;const beforeState = cloneValue(state);
   const beforeNormal = reviewSession ? cloneValue(reviewSession) : null;
@@ -2054,12 +2068,13 @@ async function runReviewSubmission(kind, operation) {
   showToast('处理中…');
   try {
     await operation();
-    const key=kind==="normal"?running.contextKey:"wrong";const current=kind==="normal"?reviewSession:wrongBookSession;retainSessions(key,current);if(current&&!current.completed&&!current.roundCompleted)state.sessions[key]=cloneValue(current);if(kind!=="normal")reviewSession=null;
+    const current=kind==='normal'?reviewSession:wrongBookSession;
+    stash(current,false);if(kind!=='normal')reviewSession=null;
 
-    await saveState();committed=true;
+    await saveState(state,{owner,beforeState});committed=true;
     reviewSubmitting = false;
-    persistNormalReviewSession();
-    reviewSubmitting = true;
+
+
     if (kind === 'normal') {
       resetWrongBookSession();
       renderReview();
@@ -2072,8 +2087,8 @@ async function runReviewSubmission(kind, operation) {
     reviewSession = beforeNormal;
     wrongBookSession = beforeWrong;
     reviewSubmitting = false;
-    persistNormalReviewSession();
-    reviewSubmitting = true;
+
+
     showToast(`保存失败：${error?.message || error}`);
     if (appLocked) {
       setFatalDataError('评分保存失败，且两份本地存储均不可用。程序已锁定，避免继续产生未保存操作。', { error: error?.message || String(error) });
@@ -2087,35 +2102,13 @@ async function runReviewSubmission(kind, operation) {
   } finally {
     reviewSubmitting = false;
     setReviewControlsDisabled(false);
+    wrTimerView();
   }
 }
 
 
 function readReviewSessions(){return state.sessions||{}}
 function writeReviewSessions(s){state.sessions=s||{}}
-
-function persistNormalReviewSession() {
-  if (reviewSubmitting || !reviewSession || !reviewSession.contextKey||reviewSession.sessionDate!==todayStr()) return;
-  const sessions = readReviewSessions();
-  if (reviewSession.completed) delete sessions[reviewSession.contextKey];
-  else sessions[reviewSession.contextKey] = cloneValue(reviewSession);
-  writeReviewSessions(sessions);
-}
-
-function restoreNormalReviewSession(contextKey = getReviewContextKey()) {
-  const sessions = readReviewSessions();
-  const saved = sessions[contextKey];
-  if (!saved || saved.completed || saved.contextKey !== contextKey || saved.sessionDate !== todayStr()) return null;
-  const validIds = new Set(state.words.map(word => word.id));
-  const queueIds = Array.isArray(saved.queueIds) ? saved.queueIds.filter(id => validIds.has(id)) : [];
-  const currentPoolIds = Array.isArray(saved.currentPoolIds) ? saved.currentPoolIds.filter(id => validIds.has(id)) : [];
-  if (!queueIds.length || !currentPoolIds.length) {
-    delete sessions[contextKey];
-    writeReviewSessions(sessions);
-    return null;
-  }
-  return { ...saved, queueIds, currentPoolIds, orderedIds: Array.isArray(saved.orderedIds) ? saved.orderedIds.filter(id => validIds.has(id)) : queueIds.slice() };
-}
 
 function clearStoredNormalReviewSession(contextKey = null) {
   if (reviewSubmitting) return;
@@ -2136,11 +2129,7 @@ function activateNormalReviewTask(mode, context = { type: 'today', sourceDate: n
   lastAutoSpokenKey = '';
 }
 
-function resetNormalReviewSession(options = {}) {
-  const { clearAllStored = true } = options;
-  reviewSession = null;
-  if (clearAllStored) clearStoredNormalReviewSession();
-}
+function resetNormalReviewSession(){reviewSession=null}
 
 function resetWrongBookSession() {
   wrongBookSession = null;
@@ -2150,13 +2139,14 @@ function getTodayBacklogWords(){return plan().backlog}
 function getTodayWeakWords(){return plan().weak}
 
 function getReviewModeLabel(mode = normalReviewMode) {
-  return ({ due: '今日到期', backlog: '历史积压', longterm: '长期巩固', weak: '薄弱词恢复' })[mode] || '复习';
+  return ({ again:'Again 独立复测', due: '今日到期', backlog: '历史积压', longterm: '长期巩固', weak: '薄弱词恢复' })[mode] || '复习';
 }
 
 function buildNormalQueue() {
   if (reviewContext.type === 'batch' && reviewContext.sourceDate) {
     return state.words.filter(word => word.createdAt === reviewContext.sourceDate).sort((a, b) => a.word.localeCompare(b.word));
   }
+  if(normalReviewMode==='again')return retests().map(e=>state.words.find(w=>w.id===e.wordId)).filter(Boolean);
   if (normalReviewMode === 'backlog') return getTodayBacklogWords();
   if (normalReviewMode === 'longterm') return getTodayLongTermWords(todayStr());
   if (normalReviewMode === 'weak') return getTodayWeakWords();
@@ -2183,7 +2173,7 @@ function buildStableNormalOrder(queue) {
 }
 
 function startNormalReviewSession() {
-  const queue = buildNormalQueue();
+  const queue = available(buildNormalQueue(),getReviewContextKey());
   const orderedIds = buildStableNormalOrder(queue);
   reviewSession = {
     type: 'normal',
@@ -2234,23 +2224,6 @@ function startWrongBookSession(queueOverride = null, remedialRound = 0) {
   };
 }
 
-function ensureNormalReviewSession() {
-  if (reviewSession && reviewSession.sessionDate !== todayStr()) reviewSession = null;
-  const contextKey = getReviewContextKey();
-  if (!reviewSession || reviewSession.contextKey !== contextKey) {
-    reviewSession = restoreNormalReviewSession(contextKey);
-  }
-  if (!reviewSession || reviewSession.contextKey !== contextKey || reviewSession.batchSize !== getBatchSize()) {
-    startNormalReviewSession();
-    return;
-  }
-  if ((reviewSession.completed||!reviewSession.queueIds.length) && reviewContext.type === 'today' && buildNormalQueue().length > 0) {
-    startNormalReviewSession();
-  }
-}
-
-function ensureWrongBookSession(){wrongBookSession??=state.sessions?.wrong;if(!wrongBookSession||wrongBookSession.sessionDate!==todayStr()||wrongBookSession.roundCompleted||!wrongBookSession.queueIds.length)startWrongBookSession()}
-
 function getSessionBatch(session) {
   if (session.type === 'wrongbook') {
     const queue = session.queueIds.map(id => {
@@ -2277,11 +2250,16 @@ function getSessionBatch(session) {
   return { queue, batches, batch, item: batch[session.wordIndex] || null, baseBatches: batches };
 }
 
+function englishHintGuide(){
+  return state.settings.hintHardException===false
+    ? '英文提示后判 Again（Hard 例外已关闭）'
+    : '依赖英文提示建议 Again；仅部分依赖可选 Hard，须注明原因'
+}
 function renderDashboard() {
   reportLink();
   const today = todayStr();
   const groups = getNormalQueueGroups(today);
-  const dueWords = groups.coreDue;
+  const dueWords=plan().due;
   const longTermAll = groups.longTermDue;
   const longTermReleased = getTodayLongTermWords(today);
   const dueRecovery = getWrongBookItems({ dueOnly: true });
@@ -2318,7 +2296,7 @@ function renderDashboard() {
     <p>① 今日到期（${coreIntervalsText} 天）：<strong>${dueProgress.completed}/${dueProgress.total}</strong>${dueProgress.done ? '，已完成。' : '。'}</p>
     <p>② 历史积压：当前待处理 <strong>${legacyDue}</strong> 个；今日 <strong>${backlogProgress.completed}/${backlogProgress.total}</strong>${backlogProgress.done ? '，已完成。' : '。'}</p>
     <p>③ 长期巩固（${longTermIntervalsText} 天）：当前待处理 <strong>${longTermAll.length}</strong> 个；今日 <strong>${longTermProgress.completed}/${longTermProgress.total}</strong>${longTermProgress.done ? '，已完成。' : '。'}</p>
-    <p>④ 当日 Again：先完成补救，10分钟后返回薄弱词恢复做独立复测。待复测 ${pendingRetests.length} 个。次日起连续${state.settings.chain}天各完成一次；漏日重计，Hard 退一级，Again 重启。</p>
+    <p>④ 当日 Again：自主选择即时补救，成功后至少等 10 分钟，再点“现在补测”。等待中 ${pendingRetests.length} 个。后续连续 ${state.settings.chain} 天复习，漏日重计；Hard 按阶段退级或重测，Again 重新开始。</p>
     <p>⑤ 薄弱词恢复（Again到期不受额度限制）：当前待处理 <strong>${recentDue}</strong> 个；今日 <strong>${weakProgress.completed}/${weakProgress.total}</strong>${weakProgress.done ? '，已完成。' : '。'}</p>
     <p>今天已录入新词 <strong>${newCount}</strong> / ${state.settings.dailyQuota}。${newCount < state.settings.dailyQuota ? `还可新增 <strong>${state.settings.dailyQuota - newCount}</strong> 个。` : '<span style="color:#059669">今日新词目标已达到。</span>'}</p>
   `;
@@ -2326,9 +2304,9 @@ function renderDashboard() {
   document.getElementById('usageNotes').innerHTML = `
     <p>1. 今日到期按 ${descendingCore} 天批次排列，批次内随机；全部先完成英文→中文，再按相同顺序完成中文→英文。</p>
     <p>2. 首页四个任务共用同一复习界面；完成一个任务后返回今日页，再自行选择下一项。</p>
-    <p>3. 历史积压、长期巩固和普通薄弱词按每日上限释放；Again恢复词额外全部释放；今日进度按完成两轮的单词计数。</p>
-    <p>4. Again 会在当前任务两轮结束后进入当日循环；Hard / Again 同时记录到后续薄弱词恢复；Again连续${state.settings.chain}天成功后${state.settings.verifyDays}天再验证。</p>
-    <p>5. 轻提示后本题中文提示最高 Good，英文提示最高 Hard；“不会，显示答案”自动判 Again。</p>
+    <p>3. 普通薄弱、历史和长期按剩余时间与各自上限分批释放。未作答的预释放队列进入时重新核对；已开始的队列保留进度。到期 Again 不占普通名额。</p>
+    <p>4. Again 到点只提示，不中断当前卡。可自行补测，再用“续做”返回。连续 ${state.settings.chain} 天成功后，${state.settings.verifyDays} 天再终验。</p>
+    <p>5. 展开中文题面不算提示。中文轻提示最高 Good；${englishHintGuide()}。“不会，显示答案”判 Again。</p>
   `;
   const duePhase1Done = batchSummary.reduce((sum, item) => sum + item.phase1Done, 0);
   const duePhase2Done = batchSummary.reduce((sum, item) => sum + item.phase2Done, 0);
@@ -2340,7 +2318,7 @@ function renderDashboard() {
       `).join('')
     : '<p class="muted">今天没有 0–30 天阶段真正到期的单词。</p>';
   document.getElementById('appVersionLine').textContent = `Version: ${APP_VERSION}`;
-  const openTask = mode => {if(['weak','backlog'].includes(mode)&&state.sessions.wrong?.sessionDate===todayStr()){switchTab('wrongbook');return}
+  const openTask=mode=>{
     activateNormalReviewTask(mode, { type: 'today', sourceDate: null });
     switchTab('review');
   };
@@ -2348,6 +2326,7 @@ function renderDashboard() {
   document.getElementById('openBacklogTaskBtn').onclick = () => openTask('backlog');
   document.getElementById('openLongTermTaskBtn').onclick = () => openTask('longterm');
   document.getElementById('openWeakTaskBtn').onclick = () => openTask('weak');
+  plannerPanel(document.getElementById('budgetPanel'),plan());drawResume();
 }
 
 
@@ -2357,11 +2336,14 @@ function coverMeaning(text) {
   const chars = Array.from(String(text || '').trim());
   return chars.slice(0, 2).join('') + (chars.length > 2 ? '…（已遮盖）' : '');
 }
-function displayPrompt(item, phase) {
-  return coverMode ? (phase === 1 ? '听音回忆' : coverMeaning(item.meaning)) : (phase === 1 ? item.word : item.meaning);
+function displayPrompt(item,phase,s){
+  if(phase===1)return coverMode?'听音回忆':item.word
+  const chinese=item.meaning.replace(/[a-z]+(?:['’-][a-z]+)*/gi,'＿')
+  return coverMode&&s.shortPrompt?coverMeaning(chinese):chinese
 }
-function displayAnswerWord(item, phase) { return coverMode && phase === 1 ? '（英文已遮盖）' : item.word; }
-function displayAnswerMeaning(item, phase) { return coverMode && phase === 2 ? coverMeaning(item.meaning) : item.meaning; }
+function displayAnswerWord(item,phase){return coverMode&&phase===1?'（英文已遮盖）':item.word}
+function displayAnswerMeaning(item){return item.meaning}
+
 function renderCoverControl(containerId, rerender) {
   const host=document.getElementById(containerId);
   if (!host) return;
@@ -2370,7 +2352,7 @@ function renderCoverControl(containerId, rerender) {
     control=document.createElement('div');
     control.dataset.coverControl='true';
     control.className='card';
-    control.innerHTML='<label style="display:flex;align-items:center;gap:10px"><input type="checkbox" style="width:auto" aria-label="遮盖模式">遮盖模式</label><p class="small muted">英→中：仅听发音，核对后只看释义。中→英：释义仅露前两个字。关闭可查看完整内容。</p>';
+    control.innerHTML='<label style="display:flex;align-items:center;gap:10px"><input type="checkbox" style="width:auto" aria-label="遮盖模式">遮盖模式</label><p class="small muted">英→中：仅听发音，核对后只看释义。中→英：默认完整中文，可选两字训练，展开不算提示。</p>';
     host.prepend(control);
   }
   const checkbox=control.querySelector('input');
@@ -2385,7 +2367,7 @@ function renderCoverControl(containerId, rerender) {
   };
 }
 
-function renderReview() {
+function renderBasicReview() {
   renderCoverControl('review', renderReview);
   ensureNormalReviewSession();
   persistNormalReviewSession();
@@ -2423,7 +2405,7 @@ function renderReview() {
     box.classList.add('hidden');
     audioStartBox.classList.add('hidden');
     summary.classList.remove('hidden');
-    summary.innerHTML = `当前没有需要处理的${getReviewModeLabel()}词。<div class="button-row wrap" style="margin-top:12px;"><button class="btn" id="emptyReturnDashboardBtn">返回今日页</button></div>`;
+    summary.innerHTML = `当前没有可从这里开始的${getReviewModeLabel()}任务。请查看今日余量或原队列。<div class="button-row wrap" style="margin-top:12px;"><button class="btn" id="emptyReturnDashboardBtn">返回今日页</button></div>`;
     document.getElementById('emptyReturnDashboardBtn').onclick = () => switchTab('dashboard');
     return;
   }
@@ -2432,11 +2414,12 @@ function renderReview() {
   summary.classList.remove('hidden');
   const overallIndex = Math.min(session.batchIndex * session.batchSize + session.wordIndex + 1, session.currentPoolIds.length);
   summary.textContent = `${getReviewModeLabel()} · ${session.remedialRound ? `当日 Again 补救第 ${session.remedialRound} 轮 · ` : ''}第 ${session.phase} 轮 ${session.phase === 1 ? '英→中' : '中→英'} · 总进度 ${overallIndex}/${session.currentPoolIds.length} · 小批次 ${Math.min(session.batchIndex + 1, batches.length)}/${batches.length} · 批内 ${Math.min(session.wordIndex + 1, batch.length)}/${batch.length}`;
-  const needsAudioStart = ['today', 'batch'].includes(reviewContext.type) && state.settings.autoPronounce && !reviewAudioEnabled;
+  const needsAudioStart = ['today', 'batch'].includes(reviewContext.type) && state.settings.autoPronounce && !reviewAudioEnabled && !session.manual && session.phase===1;
   audioStartBox.classList.toggle('hidden', !needsAudioStart);
   if (needsAudioStart) {
     box.classList.add('hidden');
     audioStartBox.innerHTML = '<button class="btn primary" id="enableReviewAudioBtn">开始复习并启用发音</button><div class="small muted" style="margin-top:8px;">iPhone 只需点击一次，之后英文→中文会自动发音。</div>';
+    const bypass=document.createElement('button');bypass.className='btn';bypass.textContent='本次手动发音';bypass.onclick=()=>{session.manual=true;renderReview()};audioStartBox.append(bypass)
     document.getElementById('enableReviewAudioBtn').onclick = async () => {
       if (reviewAudioEnabled) return;
       const button = document.getElementById('enableReviewAudioBtn');
@@ -2478,17 +2461,17 @@ function renderReview() {
   const preActions = document.getElementById('reviewPreAnswerActions');
 
   modeText.textContent = session.phase === 1 ? '第一轮：英文 → 中文，先主动回忆目标义项' : '第二轮：中文 → 英文，输入英文拼写';
-  prompt.textContent = displayPrompt(item, session.phase);
+  prompt.textContent = displayPrompt(item,session.phase,session);
   const dueInfo = reviewContext.type === 'today' && normalReviewMode === 'due' ? getCoreDueInfo(item, todayStr()) : null;
   const sourceLabel = dueInfo ? `${dueInfo.interval} 天阶段｜${item.createdAt} 新增批次｜今日到期` : ((normalReviewMode === 'longterm') ? `长期巩固｜${item.nextReviewDate || '到期日未设置'}` : `${getReviewModeLabel()}｜${item.nextReviewDate || item.createdAt || '日期未知'}`);
-  meta.textContent = coverMode ? sourceLabel : `${sourceLabel} ｜ 标签：${(item.tags || []).join(' / ') || '无'}`;
+  meta.textContent = coverMode||session.phase===2 ? sourceLabel : `${sourceLabel} ｜ 标签：${(item.tags || []).join(' / ') || '无'}`;
   inputWrap.classList.toggle('hidden', session.phase !== 2);
   if (session.phase === 2) input.value = session.inputValue;
 
   speakBtn.classList.toggle('hidden', session.phase !== 1 && !session.showAnswer);
   speakBtn.onclick = async () => { await unlockAndSpeakWord(item.word, { auto: false }); };
   if (session.phase === 1) {
-    maybeAutoSpeak(item.word, `normal:${item.id}:${session.batchIndex}:${session.remedialRound}:${session.phase}:${session.wordIndex}`);
+    if(!session.manual)maybeAutoSpeak(item.word, `normal:${item.id}:${session.batchIndex}:${session.remedialRound}:${session.phase}:${session.wordIndex}`);
   } else if (!session.showAnswer) {
     stopPronunciationPlayback();
   }
@@ -2533,7 +2516,7 @@ function renderReview() {
   document.getElementById('showAnswerBtn').onclick = () => {
     if (reviewSubmitting) return;
     session.showAnswer = true;
-    session.inputValue = document.getElementById('reviewInputEnglish').value.trim();
+    if(session.phase===2)session.inputValue = document.getElementById('reviewInputEnglish').value.trim();
     session.autoAgainReady = session.phase === 2 && !getEnglishCheckResult(session.inputValue, item.word).isCorrect;
     persistNormalReviewSession();
     renderReview();
@@ -2542,7 +2525,7 @@ function renderReview() {
     if (reviewSubmitting) return;
     session.forcedAgain = true;
     session.showAnswer = true;
-    session.inputValue = document.getElementById('reviewInputEnglish').value.trim();
+    if(session.phase===2)session.inputValue = document.getElementById('reviewInputEnglish').value.trim();
     session.autoAgainReady = true;
     persistNormalReviewSession();
     renderReview();
@@ -2566,7 +2549,7 @@ function renderReview() {
 
   if (session.usedHint) {
     ratingWrap.innerHTML = `
-      <div class="small muted">本题使用了轻提示，中文提示最高 Good，英文提示最高 Hard。</div>
+      <div class="small muted">${session.phase===1?'中文轻提示最高 Good。':'已使用英文提示。'}</div>
       <div class="button-row wrap">
         <button class="btn hard" data-action="hard">Hard</button>
         <button class="btn again" data-action="again">Again</button>
@@ -2615,7 +2598,7 @@ async function finishNormalReviewStep(rating, addToWrongBook) {
     id: uuid(), ts: new Date().toLocaleString('zh-CN'), wordId: item.id, word: item.word,
     source: reviewContext.type === 'batch' ? '日历批次复习' : getReviewModeLabel(),
     pass: session.phase === 1 ? '英→中' : '中→英', rating,
-    addedToWrongBook: addToWrongBook, inputValue: session.inputValue,
+    addedToWrongBook: false, inputValue: session.inputValue,
     usedHint: Boolean(session.usedHint), forcedAgain: Boolean(session.forcedAgain),
   });
   scorePair(session,item,prev,false);
@@ -2642,6 +2625,8 @@ async function finishNormalReviewStep(rating, addToWrongBook) {
 
   // 整个队列的英→中全部结束后，才统一开始中→英。
   if (session.phase === 1) {
+    session.currentPoolIds=session.currentPoolIds.filter(id=>!session.roundRatings[id]?.invalid)
+    if(!session.currentPoolIds.length){session.completed=true;return}
     session.phase = 2;
     session.batchIndex = 0;
     session.wordIndex = 0;
@@ -2649,23 +2634,11 @@ async function finishNormalReviewStep(rating, addToWrongBook) {
     return;
   }
 
-  const failedIds=session.currentPoolIds.filter(id=>getWrongEntry(id)?.step==='instant');
+  session.completed=true;
 
-  session.roundRatings = {};
-  session.batchIndex = 0;
-  session.wordIndex = 0;
-  if (failedIds.length) {
-    session.currentPoolIds = session.currentPoolIds.filter(id => failedIds.includes(id));
-    session.remedialRound = (session.remedialRound || 0) + 1;
-    session.phase = 1;
-    persistNormalReviewSession();
-    return;
-  }
-  session.completed = true;
-  clearStoredNormalReviewSession(session.contextKey);
 }
 
-function renderWrongBook() {
+function renderBasicWrongBook() {
   renderCoverControl('wrongbook', renderWrongBook);
   const allItems = getWrongBookItems();
   const dueItems = getWrongBookItems({ dueOnly: true });
@@ -2688,7 +2661,7 @@ function renderWrongBook() {
   if (session.roundCompleted) {
     roundDone.classList.remove('hidden');
     const nextDates = allItems.map(item => item.nextReviewDate).filter(Boolean).sort();
-    roundDone.innerHTML = `今天的薄弱词复习已完成。当前仍有 <strong>${allItems.length}</strong> 个活跃词。${nextDates.length ? `下一批日期：${escapeHtml(nextDates[0])}` : ''}`;
+    roundDone.innerHTML = `本轮已完成，请返回今日页查看剩余任务和预算。当前仍有 <strong>${allItems.length}</strong> 个活跃词。${nextDates.length ? `下一批日期：${escapeHtml(nextDates[0])}` : ''}`;
     box.innerHTML = '';
     return;
   }
@@ -2696,7 +2669,7 @@ function renderWrongBook() {
   roundDone.classList.add('hidden');
   const { queue, batches, batch, item } = getSessionBatch(session);
   if (queue.length === 0 || !item) {
-    box.innerHTML = `<div class="muted">今天没有到期的薄弱词。当前活跃词 ${allItems.length} 个，已按计划分散到后续日期。</div>`;
+    box.innerHTML = `<div class="muted">当前没有可在此开始的任务。当前活跃词 ${allItems.length} 个，请查看今日余量或从原队列续做。</div>`;
     return;
   }
 
@@ -2708,7 +2681,7 @@ function renderWrongBook() {
     <div class="summary-pill">${session.remedialRound ? `当天补强第 ${session.remedialRound} 轮 · ` : ''}小批次 ${Math.min(session.batchIndex + 1, batches.length)}/${batches.length} · 第 ${session.phase} 轮 · ${Math.min(session.wordIndex + 1, batch.length)}/${batch.length}</div>
     <p class="muted">${session.phase === 1 ? '第一轮：英文 → 中文' : '第二轮：中文 → 英文'} <span class="source-badge">${sourceText}</span></p>
     <div class="prompt-row">
-      <div class="prompt">${escapeHtml(displayPrompt(item, session.phase))}</div>
+      <div class="prompt">${escapeHtml(displayPrompt(item,session.phase,session))}</div>
       ${session.phase === 1 ? '<button class="icon-btn" id="wrongbookSpeakBtn" type="button" aria-label="播放发音">🔊</button>' : ''}
     </div>
     ${hintText ? `<div class="hint-box">${escapeHtml(hintText)}</div>` : ''}
@@ -2744,7 +2717,7 @@ function renderWrongBook() {
   } else {
     if (!session.showAnswer) stopPronunciationPlayback();
     document.getElementById('wrongbookInputEnglish').oninput = e => {
-      session.inputValue = e.target.value;
+      if(session.showAnswer)return;session.inputValue = e.target.value;stash(session);
       if (session.showAnswer) renderWrongBook();
     };
   }
@@ -2780,7 +2753,7 @@ function renderWrongBook() {
     actions.innerHTML = `<div class="small" style="color:#be123c">${session.forcedAgain ? '已选择“不会”，本题判为 Again。' : '拼写不匹配，本题自动判为 Again。'}</div><div class="button-row wrap"><button class="btn again" data-action="again">已判 Again，下一题</button></div>`;
     actions.querySelector('[data-action="again"]').onclick = () => submit('Again');
   } else if (session.usedHint) {
-    actions.innerHTML = `<div class="small muted">使用轻提示后中文提示最高 Good，英文提示最高 Hard。</div><div class="button-row wrap"><button class="btn hard" data-action="hard">Hard</button><button class="btn again" data-action="again">Again</button></div>`;
+    actions.innerHTML = `<div class="small muted">${session.phase===1?'中文轻提示最高 Good。':'已使用英文提示。'}</div><div class="button-row wrap"><button class="btn hard" data-action="hard">Hard</button><button class="btn again" data-action="again">Again</button></div>`;
     if(session.usedHint&&session.phase===1)hintGood(actions,submit);
     actions.querySelector('[data-action="hard"]').onclick = () => submit('Hard');
     actions.querySelector('[data-action="again"]').onclick = () => submit('Again');
@@ -2832,39 +2805,8 @@ async function finishWrongBookReviewStep(rating) {
   session.inputValue = '';
   session.usedHint = false;
   session.forcedAgain = false;
+  moveWrongCursor(session);
 
-  if (session.phase === 1) {
-    if (!isLastWordInBatch) session.wordIndex += 1;
-    else {
-      session.phase = 2;
-      session.wordIndex = 0;
-    }
-    return;
-  }
-
-  if(getWrongEntry(item.id)?.step==='instant')session.remedialIds.push(item.id);
-
-  delete session.roundRatings[item.id];
-
-  if (!isLastWordInBatch) {
-    session.wordIndex += 1;
-  } else if (!isLastBatch) {
-    session.batchIndex += 1;
-    session.phase = 1;
-    session.wordIndex = 0;
-  } else {
-    const remedialIds = [...new Set(session.remedialIds)];
-    if (remedialIds.length && session.remedialRound < 2) {
-      const remedialQueue = remedialIds.map(id => {
-        const word = state.words.find(w => w.id === id);
-        const entry = state.wrongBook.find(row => row.wordId === id);
-        return word ? { ...word, ...(entry || {}), id: word.id } : null;
-      }).filter(Boolean);
-      startWrongBookSession(remedialQueue, session.remedialRound + 1);
-    } else {
-      session.roundCompleted = true;
-    }
-  }
 }
 
 function renderCalendar() {
@@ -3026,10 +2968,15 @@ function attachWordCardEvents(container) {
     if (editBtn) editBtn.onclick = (e) => { e.stopPropagation(); activeSwipeCard = null; openEditModal(word.id); };
     if (deleteBtn) deleteBtn.onclick = async (e) => {
       e.stopPropagation();
+      if(sessionReferencesWord(id))return showToast('此词仍在未完成的复习队列中，包括已评分的卡片。请完成该队列后再删除。')
       if (!confirm('确定删除这个单词吗？')) return;
-      state.words = state.words.filter(w => w.id !== id);
-      state.wrongBook = state.wrongBook.filter(item => item.wordId !== id);
-      await saveState();
+      const next=cloneValue(state)
+      next.words=next.words.filter(w=>w.id!==id)
+      next.wrongBook=next.wrongBook.filter(item=>item.wordId!==id)
+      noteChange(next,'手动删除',id,null,'用户确认',weakSize(next)-weakSize(state))
+      try{await saveState(next)}catch(err){showToast(err.message);return}
+
+
       resetNormalReviewSession();
       resetWrongBookSession();
       renderAll();
@@ -3097,6 +3044,8 @@ function renderLog() {
 }
 
 function renderSettings() {
+  document.getElementById('hintHard').checked=state.settings.hintHardException!==false
+  document.getElementById('schemaHealth').textContent=diagnosticsText(state);
   document.getElementById('dailyQuotaSelect').value = String(state.settings.dailyQuota);
   document.getElementById('intervalInput').value = state.settings.intervals.join(',');
   renderPrefs();
@@ -3147,6 +3096,7 @@ function renderSettings() {
           <div>错词本数：${pendingImportPreview.wrongBookCount}</div>
           <div>记录数：${pendingImportPreview.logCount}</div>
           <div>设置存在：${pendingImportPreview.hasSettings ? '是' : '否'}</div>
+          <div>${escapeHtml(pendingImportPreview.diagnostics)}</div>
           <div>复习间隔：${escapeHtml(pendingImportPreview.intervals)}</div>
           <div>每日新学词数：${escapeHtml(String(pendingImportPreview.dailyQuota))}</div>
           <div>疑似乱码词条数：${pendingImportPreview.suspiciousCount}</div>
@@ -3162,8 +3112,21 @@ function renderSettings() {
       </div>`;
     document.getElementById('confirmImportBtn').onclick = async () => {
       if (!pendingImportState) return;
-      const importedState = sanitizeImportedState(pendingImportState);if(pendingImportState.schema!==8){try{importedState.originalKey=await protectOriginal(pendingImportState)}catch(e){showToast(e.message);return}}
-      try{await saveState(importedState,{allowLargeDecrease:true,snapshotReason:'import-before'})}catch(e){showToast(e.message);return}
+      if(pendingImportPreview.generation!==foregroundGeneration)return showToast('预览后数据已变化，请重新选择文件核对后再导入')
+      if(state.words.length&&!confirm('确认用备份替换当前数据？现有数据将先创建快照。'))return;
+      try{
+        await withWriter(async owner=>{
+          const raw=pendingImportState
+          const importedState=sanitizeImportedState(cloneValue(raw))
+          if(raw.schema!==9){
+            if(importedState.originalKey)importedState.legacyOriginalKey=importedState.originalKey
+            importedState.originalKey=await protectOriginal(raw)
+          }
+          const audit=importedState.importAudit??=[]
+          audit.push({at:Date.now(),from:state.words.length,to:importedState.words.length,kind:'导入',delta:weakSize(importedState)-weakSize(state)})
+          await saveState(importedState,{owner,allowLargeDecrease:true,snapshotReason:'import-before'})
+        })
+      }catch(e){showToast('导入未提交：'+e.message);return}
       pendingImportState = null;
       pendingImportPreview = null;
       exportPreviewText = '';
@@ -3206,9 +3169,13 @@ function renderSettings() {
   }
 }
 
-function switchTab(tabId) {
-  if (document.getElementById('review')?.classList.contains('active') && tabId !== 'review') persistNormalReviewSession();
-  if (!['review', 'wrongbook'].includes(tabId)) stopPronunciationPlayback({ invalidate: true });
+function switchTab(tabId){
+  if(reviewSubmitting)return;
+  wrTimerFlush()
+  if(document.getElementById('review').classList.contains('active')&&tabId!=='review')persistNormalReviewSession()
+  stopPronunciationPlayback({invalidate:true})
+
+
   document.querySelectorAll('.view').forEach(el => el.classList.remove('active'));
   document.getElementById(tabId).classList.add('active');
   document.querySelectorAll('.bottom-nav button').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === tabId));
@@ -3220,14 +3187,15 @@ function switchTab(tabId) {
   if(tabId==='wrongbook'){if(!state.sessions.wrong)wrongBookSession=null;renderWrongBook()}
   if (tabId === 'log') renderLog();
   if (tabId === 'settings') renderSettings();
+  wrTimerView();updateRetests()
 }
 
 function renderAll() {
   renderDashboard();
-  renderReview();
+  if(document.getElementById('review').classList.contains('active'))renderReview()
   renderCalendar();
   renderLibrary();
-  renderWrongBook();
+  if(document.getElementById('wrongbook').classList.contains('active'))renderWrongBook()
   renderLog();
   renderSettings();
 }
@@ -3246,6 +3214,7 @@ function openEditModal(wordId) {
   setExampleSwitchVisible('nextEditExampleBtn', false);
   document.getElementById('editTagInput').value = (word.tags || []).join(', ');
   document.getElementById('editCreatedAtInput').value = word.createdAt || todayStr();
+  loadGroups(word)
   document.getElementById('editModal').classList.remove('hidden');
 }
 
@@ -3276,11 +3245,12 @@ async function saveEditModal() {
   target.exampleMeaning = document.getElementById('editExampleMeaningInput').value.trim();
   target.tags = document.getElementById('editTagInput').value.split(',').map(s => s.trim()).filter(Boolean);
   target.createdAt = document.getElementById('editCreatedAtInput').value || todayStr();
+  if(!saveGroups(target))return
   try {
     await saveState(nextState);
   } catch (error) {
     console.error(error);
-    showToast('保存失败，请重试');
+    showToast('保存失败，请重试：'+error.message);
     return;
   }
   closeEditModal();
@@ -3310,7 +3280,7 @@ async function addWord(entry) {
     await saveState(nextState);
   } catch (error) {
     console.error(error);
-    return { ok: false, saveFailed: true };
+    return { ok: false, saveFailed: true, error:error.message };
   }
   resetNormalReviewSession();
   resetWrongBookSession();
@@ -3329,7 +3299,7 @@ async function handleAddTodayWord() {
   const tags = document.getElementById('tagInput').value.split(',').map(s => s.trim()).filter(Boolean);
   if (!word || !meaning) return showToast('请填写单词和释义');
   const result = await addWord({ word, meaning, example, exampleMeaning, tags, createdAt: todayStr(), stageIndex: 0, scheduleStage: 0, nextReviewDate: todayStr() });
-  if (!result?.ok) return showToast(result.saveFailed ? '保存失败，请重试，草稿已保留' : `该单词已在词库中，未重复录入（${result.duplicate.word}）`);
+  if (!result?.ok) return showToast(result.saveFailed ? '保存失败，草稿已保留。'+(result.error||'请重试') : `该单词已在词库中，未重复录入（${result.duplicate.word}）`);
   document.getElementById('wordInput').value = '';
   document.getElementById('meaningInput').value = '';
   autoResizeTextarea(document.getElementById('meaningInput'));
@@ -3351,7 +3321,7 @@ async function handleAddWordToSelectedDate() {
   const tags = document.getElementById('calendarTagInput').value.split(',').map(s => s.trim()).filter(Boolean);
   if (!word || !meaning) return showToast('请填写单词和释义');
   const result = await addWord({ word, meaning, example, exampleMeaning, tags, createdAt: selectedDate, stageIndex: 0, scheduleStage: 0, nextReviewDate: selectedDate <= todayStr() ? todayStr() : selectedDate });
-  if (!result?.ok) return showToast(result.saveFailed ? '保存失败，请重试，草稿已保留' : `该单词已在词库中，未重复录入（${result.duplicate.word}）`);
+  if (!result?.ok) return showToast(result.saveFailed ? '保存失败，草稿已保留。'+(result.error||'请重试') : `该单词已在词库中，未重复录入（${result.duplicate.word}）`);
   document.getElementById('calendarWordInput').value = '';
   document.getElementById('calendarMeaningInput').value = '';
   autoResizeTextarea(document.getElementById('calendarMeaningInput'));
@@ -3418,7 +3388,7 @@ function bindEvents() {
   }));
 
   document.getElementById('addBatchDemoBtn').addEventListener('click', async () => {
-    await createSnapshot('batch-add-before', state);
+    const next=cloneValue(state);
     const demo = [
       ['negotiate', '谈判；协商', 'We need to negotiate a better price.', '我们需要协商一个更好的价格。', ['工作', '口语']],
       ['commute', '通勤', 'My commute takes about forty minutes.', '我通勤大约需要四十分钟。', ['口语']],
@@ -3433,10 +3403,11 @@ function bindEvents() {
         skipped += 1;
         continue;
       }
-      state.words.push(normalizeWord({ id: uuid(), word, meaning, example, exampleMeaning, tags, createdAt: todayStr(), stageIndex: 0, scheduleStage: 0, nextReviewDate: todayStr() }));
+      next.words.push(normalizeWord({ id: uuid(), word, meaning, example, exampleMeaning, tags, createdAt: todayStr(), stageIndex: 0, scheduleStage: 0, nextReviewDate: todayStr() }));
       added += 1;
     }
-    await saveState();
+    try{await saveState(next,{snapshotReason:'batch-add-before'})}
+    catch(e){return showToast('示例未保存：'+e.message)}
     resetNormalReviewSession();
     resetWrongBookSession();
     renderAll();
@@ -3515,13 +3486,12 @@ function bindEvents() {
   });
 
   document.getElementById('skipBtn').addEventListener('click', () => {
-    ensureNormalReviewSession();
-    runReviewSubmission('normal', async () => {
-      await finishNormalReviewStep('Again', true);
-      showToast('跳过已按 Again 处理');
-    });
+    // Grade only the displayed card. Rechecking a preview here could change it.
+    if (!reviewSession || reviewSession.completed || !getSessionBatch(reviewSession).item) return;
+    runReviewSubmission('normal', () => finishNormalReviewStep('Again', true));
   });
   document.getElementById('reviewInputEnglish').addEventListener('input', e => {
+    if(reviewSession?.showAnswer||reviewSubmitting)return;
     ensureNormalReviewSession();
     reviewSession.inputValue = e.target.value;
     persistNormalReviewSession();
@@ -3553,25 +3523,29 @@ function bindEvents() {
       renderSettings();
       return showToast('复习间隔不能为空');
     }
-    if(!confirm('确认保存复习设置？已排日期将保留，新参数用于后续安排。'))return;const oldIntervals = state.settings.intervals;
-    state.settings.dailyQuota = dailyQuota;
-    state.settings.batchSize = dailyQuota;
-    state.settings.intervals = nextIntervals;
-    state.settings.backlogDailyLimit = Number(document.getElementById('backlogDailyLimitSelect').value) || 0;
-    state.settings.longTermDailyLimit = Math.min(999, Math.max(0, Number(document.getElementById('longTermDailyLimitSelect').value) || 0));
-    state.settings.weakDailyLimit = Math.min(999, Math.max(0, Number(document.getElementById('weakDailyLimitSelect').value) || 0));
-    state.settings.pronunciationLocale = document.getElementById('pronunciationLocaleSelect').value || 'en-US';
-    state.settings.autoPronounce = document.getElementById('autoPronounceCheckbox').checked;
-    state.settings.cachePronunciationOnAdd = document.getElementById('cachePronunciationOnAddCheckbox').checked;
-    state.settings.pronunciationSettingsVersion = PRONUNCIATION_SETTINGS_VERSION;
-    state.words = state.words.map(word => {
+    const previous=state.settings, next=cloneValue(state);
+    if(!confirm('确认保存复习设置？已排日期将保留，新参数用于后续安排。'))return;const oldIntervals = next.settings.intervals;
+    next.settings.hintHardException=document.getElementById('hintHard').checked
+    next.settings.dailyQuota = dailyQuota;
+    next.settings.batchSize = dailyQuota;
+    next.settings.intervals = nextIntervals;
+    next.settings.backlogDailyLimit = Number(document.getElementById('backlogDailyLimitSelect').value) || 0;
+    next.settings.longTermDailyLimit = Math.min(999, Math.max(0, Number(document.getElementById('longTermDailyLimitSelect').value) || 0));
+    next.settings.weakDailyLimit = Math.min(999, Math.max(0, Number(document.getElementById('weakDailyLimitSelect').value) || 0));
+    next.settings.pronunciationLocale = document.getElementById('pronunciationLocaleSelect').value || 'en-US';
+    next.settings.autoPronounce = document.getElementById('autoPronounceCheckbox').checked;
+    next.settings.cachePronunciationOnAdd = document.getElementById('cachePronunciationOnAddCheckbox').checked;
+    next.settings.pronunciationSettingsVersion = PRONUNCIATION_SETTINGS_VERSION;
+    next.words = next.words.map(word => {
       const nextStage = remapStageIndex(oldIntervals, nextIntervals, word.scheduleStage || word.stageIndex || 0);
       return { ...word, scheduleStage: nextStage, stageIndex: nextStage };
     });
-    for(const k of Object.keys(knobs))state.settings[k]=bounded(document.getElementById('pref-'+k).value,state.settings[k],1,9999);state.sessions={};
+    for(const k of Object.keys(knobs))next.settings[k]=bounded(document.getElementById('pref-'+k).value,next.settings[k],1,9999);
 
-    settingsMessage = `已保存：正常间隔 ${nextIntervals.join(', ')} 天；历史积压每天 ${state.settings.backlogDailyLimit} 个；长期巩固每天最多 ${state.settings.longTermDailyLimit} 个；薄弱词每天最多 ${state.settings.weakDailyLimit} 个。`;
-    await saveState();
+    const savedMessage = `已保存：正常间隔 ${nextIntervals.join(', ')} 天；历史积压每天最多 ${next.settings.backlogDailyLimit} 个；长期巩固每天最多 ${next.settings.longTermDailyLimit} 个；普通薄弱词每天最多 ${next.settings.weakDailyLimit} 个。`;
+    noteChange(next,'设置',previous,cloneValue(next.settings),prompt('调整原因（可选）')||'用户确认');
+    try{await saveState(next)}catch(e){showToast('设置未保存：'+e.message);return}
+    settingsMessage=savedMessage;
     resetNormalReviewSession();
     resetWrongBookSession();
     lastAutoSpokenKey = '';
@@ -3603,7 +3577,9 @@ function bindEvents() {
     const file = event.target.files?.[0];
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text());checkFile(parsed);
+      const generation=foregroundGeneration
+      const parsed = JSON.parse((await file.text()).replace(/^\uFEFF/,''));checkFile(parsed);
+      if(activeWriter||generation!==foregroundGeneration)throw Error('读取期间数据有更新，请重新选择文件')
       const rawImported = parsed?.state && parsed?.metadata ? parsed.state : parsed;
       const shape = validateRawStateShape(rawImported);
       if (!shape.ok) throw new Error(shape.error);
@@ -3615,6 +3591,8 @@ function bindEvents() {
       }, 0);
       pendingImportState = rawImported;
       pendingImportPreview = {
+        generation,
+        diagnostics:diagnosticsText(normalized),
         fileName: file.name,
         wordCount: words.length,
         wrongBookCount: (normalized.wrongBook || []).filter(item => item.active !== false).length,
@@ -3627,10 +3605,10 @@ function bindEvents() {
       };
       dataMessage = '已读取 JSON，请先查看导入前预检结果。';
       renderSettings();
-    } catch {
+    } catch(error) {
       pendingImportState = null;
       pendingImportPreview = null;
-      dataMessage = '导入失败，请检查 JSON 文件。';
+      dataMessage='导入失败：'+error.message;
       renderSettings();
       showToast('导入失败');
     } finally {
@@ -3639,7 +3617,9 @@ function bindEvents() {
   });
 
   document.getElementById('createSnapshotBtn')?.addEventListener('click', async () => {
-    await createSnapshot('manual', state);
+    try{
+      if(!await withWriter(()=>createSnapshot('manual',state)))throw Error('快照未写入')
+    }catch(e){return showToast(e.message)}
     renderSettings();
     showToast('已创建快照');
   });
@@ -3648,9 +3628,9 @@ function bindEvents() {
     const exportBtn = event.target.closest('.export-snapshot-btn');
     const id = restoreBtn?.dataset.id || exportBtn?.dataset.id;
     if (!id) return;
-    const snapshot = await getSnapshotById(id);
-    if (!snapshot) return showToast('未找到快照');
     if (restoreBtn) {
+      const snapshot=snapshotSummaries.find(s=>s.id===id)
+      if(!snapshot)return showToast('未找到快照')
       if (!confirm(`确定恢复该快照吗？快照包含 ${snapshot.wordCount} 个词。恢复前会再保存当前状态。`)) return;
       try {
         await restoreSnapshot(id);
@@ -3660,6 +3640,8 @@ function bindEvents() {
         showToast(`恢复失败：${error?.message || error}`);
       }
     } else {
+      const snapshot = await getSnapshotById(id);
+      if (!snapshot) return showToast('未找到快照');
       downloadJSONFile({ ...snapshot.state, snapshotMetadata: { id: snapshot.id, reason: snapshot.reason, createdAt: snapshot.createdAt, checksum: snapshot.checksum } }, `word_recall_snapshot_${snapshot.createdAt.slice(0, 10)}.json`);
     }
   });
@@ -3667,7 +3649,8 @@ function bindEvents() {
   document.getElementById('clearAllBtn').addEventListener('click', async () => {
     if (!confirm('确定清空所有本地数据吗？')) return;
     const emptyState = structuredClone(defaultState);
-    await saveState(emptyState, { allowLargeDecrease: true, snapshotReason: 'clear-all-before' });
+    try{await saveState(emptyState, { allowLargeDecrease: true, snapshotReason: 'clear-all-before' })}
+    catch(e){return showToast('清空未提交：'+e.message)}
     clearDraft('today');
     clearDraft('calendar');
     resetNormalReviewSession();
@@ -3726,11 +3709,7 @@ async function registerSW() {
 // Schema 8. Dates are local calendar dates; retest deadlines are absolute milliseconds.
 const knobs={goal:[65,'全局目标（词）'],ops:[160,'操作预警（次）'],minutes:[45,'有效分钟目标'],hardDays:[3,'Hard 首复天数'],hintDays:[1,'提示 Hard 天数'],verifyDays:[7,'恢复末次间隔（天）'],legacyDays:[7,'历史复核（天）'],chain:[3,'Again 连续天数']}
 function bounded(x,f,min=0,max=999){return Number.isInteger(+x)&&+x>=min&&+x<=max?+x:f}
-function checkFile(parsed){
-  const {exportMetadata,...data}=parsed
-  const sum=exportMetadata?.checksum||parsed.metadata?.checksum
-  if(sum&&checksumState(exportMetadata?data:parsed.state)!==sum)throw Error('文件校验失败，请改用完整原始备份')
-}
+
 function preferences(s){return Object.fromEntries(Object.entries(knobs).map(([k,[v]])=>[k,bounded(s[k],v,1,9999)]))}
 function validDay(x){return typeof x==='string'&&/^[1-9]\d{3}-\d\d-\d\d$/.test(x)&&Number.isFinite(Date.parse(x))&&new Date(x).toISOString().slice(0,10)===x}
 function migrate(raw,settings,words,wrongBook,logs){
@@ -3769,11 +3748,11 @@ function migrate(raw,settings,words,wrongBook,logs){
       if(e.step==='instant')e.nextReviewDate=today
     }
   }
-  return {settings,words,wrongBook,logs,schema:8,originalKey:raw.originalKey||'',repair:raw.repair||repair,days:raw.days||{},sessions:raw.sessions||{}}
+  return {settings,words,wrongBook,logs,schema:9,originalKey:raw.originalKey||'',repair:raw.repair||repair,days:raw.days||{},sessions:raw.sessions||{}}
 }
 async function protectOriginal(raw){
   if(!db)throw Error('迁移需要 IndexedDB，未写入')
-  const key='before-schema8-'+checksumState(raw)
+  const key='before-schema9-'+checksumState(raw)
   const existing=await dbGetFrom(STORE_META,key)
   if(existing){
     if(JSON.stringify(existing)!==JSON.stringify(raw))throw Error('备份键冲突')
@@ -3825,68 +3804,29 @@ function trend(d){
   const events=days.flatMap(x=>x.events),net=events.reduce((n,e)=>n+e.delta,0)
   return {days,net,events}
 }
-function plan(d=todayStr(),now=Date.now()){
-  const s=state.settings,day=state.days[d]||{events:[],seconds:0},hist=trend(d)
-  const list={weak:[],backlog:[],longterm:[],due:[]},taken=new Set(),done=new Set(day.events.map(x=>x.id))
-  const limits={weak:s.weakDailyLimit,backlog:s.backlogDailyLimit,longterm:s.longTermDailyLimit}
-  for(const x of day.events)if(x.slot in limits)limits[x.slot]--
-  const map=new Map(state.words.map(w=>[w.id,w]))
-  function take(k,w){if(!taken.has(w.id)){taken.add(w.id);done.add(w.id);list[k].push(w);return true}}
-  const pool={weak:[],backlog:[],longterm:[]}
-  for(const e of state.wrongBook){
-    const k=lane(e)
-    if(!k||!ready(e,d,now))continue
-    const bonus=Math.min(6,e.errorCount+e.weakCount)+Math.min(5,e.failures||0)+(e.credit?9:0)+(e.lastResult==='Again'?3:0)+(k==='verify'?7:0)
-    pool[group(k)].push({w:map.get(e.wordId),p:dateDiffDays(e.nextReviewDate,d)+bonus,k,e})
-  }
-  for(const w of state.words){
-    const [k,date]=normalTask(w,d)
-    if(date>d)continue
-    if(k==='due')take('due',w)
-    else pool.longterm.push({w,k,p:dateDiffDays(date,d)+Math.min(30,dateDiffDays(validDay(w.lastReviewDate)?w.lastReviewDate:w.createdAt,d)/10)+(w.lastFinalRating==='Again'?4:0)})
-  }
-  for(const a of Object.values(pool))a.sort((a,b)=>b.p-a.p)
-  for(const v of pool.weak.filter(x=>x.k==='again').sort((a,b)=>Number(['wait','instant'].includes(b.e.step))-Number(['wait','instant'].includes(a.e.step))))take('weak',v.w)
-  const reserve=Math.max(0,s.dailyQuota-state.words.filter(w=>w.createdAt===d).length)
-  let seats=Math.max(0,s.goal-done.size-reserve)
-  const pressure=hist.net>0||hist.days.some(x=>x.seconds>s.minutes*60||x.events.length*2>s.ops)
-  if(pressure)seats=Math.min(seats,Math.max(3,Math.floor(s.ops/2)-day.events.length-taken.size-reserve-6))
-  if(day.seconds>=s.minutes*60||day.events.length*2>=s.ops)seats=0
-  const used=new Set(day.events.map(e=>e.slot))
-  // Rotate a protected seat across the two subqueues sharing each cap.
-  for(const [key,sub] of [['longterm','catchup'],['backlog','verify']]){
-    const q=pool[key],turn=(Math.floor(Date.parse(d)/86400000)+day.events.filter(x=>x.slot===key).length)%2
-    const i=q.findIndex(v=>(v.k===sub)===!!turn&&!taken.has(v.w.id))
-    if(i>0)q.unshift(...q.splice(i,1))
-  }
-  function fill(k,n){
-    const q=pool[k]
-    while(seats&&limits[k]>0&&q.length&&n>0){
-      const v=q.shift()
-      if(v.k==='again'||!take(k,v.w))continue
-      limits[k]--;seats--;n--
-    }
-  }
-  const order=['weak','backlog','longterm']
-  const start=Math.floor(Date.parse(d)/86400000)%3
-  for(let i=0;i<3;i++){let k=order[(i+start)%3];if(!used.has(k))fill(k,1)}
-  fill('weak',999)
-  while(seats>0){let before=seats;fill('backlog',1);fill('longterm',1);if(seats===before)break}
-  return list
-}
 
 function settle(w,r,hint,uid,mode,d=todayStr(),now=Date.now()){
   const day=dayData(d),s=state.settings,id=w.id
-  if(day.events.some(x=>x.uid===uid))return
+  if(Object.values(state.days).some(j=>j.events.some(x=>x.uid===uid)))return
   let e=getWrongEntry(id)
   const from=lane(e),before=e?.step||'',t=normalTask(w,d),bad=['Hard','Again'].includes(r)
   const special=from==='again'&&['instant','wait'].includes(before)
+  const mark=w.recheckPending||e?.recheckPending;
+  const locked=mark?.scheduledDate>d||special&&!ready(e,d,now);
   const due=from&&ready(e,d,now),base=t[1]<=d&&!special
   const tasks=[...(base?[t[0]]:[]),...(due?[from]:[])]
   const ev={uid,id,r,from,before,tasks,mode,slot:mode,delta:0,flags:[],at:now}
   if(from==='again'&&mode==='weak'||special)ev.slot=''
   if(mode==='wrong')ev.slot=from==='again'?'':group(from)
-  if(!tasks.length&&mode!=='batch')return
+  if(locked||(!tasks.length&&!mark)){
+    if(mode!=='batch')return
+    Object.assign(ev,{practice:true,slot:'',tasks:[],to:from,after:before,next:t[0]})
+    day.events.push(ev);return ev
+  }
+  if(mark){
+    ev.flags.push('待复核已测');ev.recheck=true;ev.slot=''
+    delete w.recheckPending;if(e)delete e.recheckPending
+  }
   if(base)advance(w,t,r,d)
   w.lastFinalRating=r;w.lastReviewDate=d
   const flag=x=>ev.flags.push(x)
@@ -3942,43 +3882,17 @@ function settle(w,r,hint,uid,mode,d=todayStr(),now=Date.now()){
     if(e)e.recoverySuccessDate=d
   }
   if(e&&(bad||due)){e.lastReviewDate=d;e.lastResult=r}
+  if(e&&special&&e.step==='wait')e.waitFrom=d
   ev.to=lane(e);ev.after=e?.step||'';ev.next=normalTask(w,d)[0]
   day.events.push(ev)
   return ev
 }
-function scorePair(session,item,result,wrong){
-  const w=state.words.find(x=>x.id===item.id),log=state.logs[0]
-  log.wordId=item.id;log.date=todayStr()
-  if(log.usedHint)w.hintUseCount++
-  if(session.phase===1){result.firstLog=log.id;return}
-  if(!result.phase1)throw Error('缺少第一方向，请重新开始')
-  log.pair=result.firstLog
-  log.spelling=!session.forcedAgain&&log.rating==='Again'&&!!log.inputValue
-  const mode=wrong?'wrong':reviewContext.type==='batch'?'batch':normalReviewMode
-  const ev=settle(w,worseRating(result.phase1,result.phase2),result.hint1||result.hint2,result.firstLog||log.id,mode)
-  log.addedToWrongBook=ev?.delta===1
-  if(ev){ev.a=result.phase1;ev.b=result.phase2;ev.spelling=log.spelling;ev.giveUp=!!(result.forced1||result.forced2)}
-  dayData().after=inventory(todayStr(),Date.now())
-}
+
 function stageText(e){
   const label={hard:'Hard',instant:'即时补救',wait:'十分钟复测',chain:'连续恢复',final:'最终复核',verify:'历史复核'}
   return (label[e.step]||'历史积压')+(e.step==='chain'?' '+e.credit+'/'+state.settings.chain:e.step==='hard'?' '+e.credit+'/2':'')
 }
-function retainSessions(key,session){
-  const ids=new Set(session?.queueIds||[])
-  for(const [k,saved] of Object.entries(state.sessions)){
-    if(k===key||saved.sessionDate!==todayStr()||saved.queueIds.some(id=>ids.has(id)))delete state.sessions[k]
-  }
-}
-function allowedWrong(){
-  const p=plan(),busy=new Set()
-  for(const key of ['today:weak','today:backlog']){
-    const session=state.sessions[key]
-    if(session?.sessionDate===todayStr()&&Object.keys(session.roundRatings||{}).length)
-      session.queueIds.forEach(id=>busy.add(id))
-  }
-  return [...p.weak,...p.backlog].filter(w=>!busy.has(w.id))
-}
+
 function finished(k,d=todayStr()){
   return new Set((state.days[d]?.events||[]).filter(x=>x.tasks.some(y=>group(y)===k)).map(x=>x.id))
 }
@@ -3992,120 +3906,3 @@ function renderPrefs(){
  const box=document.getElementById('prefs')
  box.innerHTML=Object.entries(knobs).map(([k,[v,label]])=>'<label>'+label+'<input id="pref-'+k+'" type="number" min="1" max="9999" value="'+bounded(state.settings[k],v,1,9999)+'"></label>').join('')+'<p class="small">目标为软预算，不截断新词、正常到期或 Again。恢复参数只影响后续排期。限额 0 仅暂停单独释放。</p>'
 }
-let touched=0
-function tick(now=Date.now()){
- const active=document.visibilityState==='visible'&&document.querySelector('#review.active,#wrongbook.active,#add.active')
- const elapsed=now-touched
- if(active&&touched&&elapsed>0&&elapsed<=60000&&formatDate(new Date(touched))===todayStr())dayData().seconds+=elapsed/1000
- touched=active?now:0
-}
-for(const name of ['pointerdown','keydown','input'])document.addEventListener(name,()=>tick(),true)
-document.addEventListener('visibilitychange',()=>{touched=0;if(!document.hidden&&!appLocked&&!reviewSubmitting&&state.days)renderDashboard()})
-function percent(n,d){return d?(100*n/d).toFixed(1)+'%':'—'}
-function uniq(a){return new Set(a.map(x=>x.id)).size}
-function ratingLine(a){
- const without=a.filter(x=>x.usedHint===false)
- return ['Easy','Good','Hard','Again','提示'].map(r=>{
-  let n=a.filter(x=>r==='提示'?x.usedHint:x.rating===r).length
-  return r+' '+n+' ('+percent(n,a.length)+')'
- }).join(' · ')+'；无提示成功 '+percent(without.filter(x=>['Good','Easy'].includes(x.rating)).length,without.length)+' / '+without.length+' 次无提示；拼错 '+(a.some(x=>x.date)?a.filter(x=>x.spelling).length:'—')
-}
-function suggest(d){
- const {days,net,events}=trend(d),s=state.settings
- if(days.length<7||events.length<70)return '需最近 7 个完整自然日均有观测且合计 ≥70 轮，暂不建议改参数。'
- const avg=events.length*2/7,over=avg>s.ops||days.reduce((a,x)=>a+x.seconds,0)>420*s.minutes
- const k=over?(s.backlogDailyLimit>1?'backlogDailyLimit':'weakDailyLimit'):net>0?'weakDailyLimit':s.longTermDailyLimit===0?'longTermDailyLimit':'backlogDailyLimit'
- const v=s[k],n=over?Math.max(1,v-2):Math.min(999,v+2)
- const why='近七日净变化 '+net+'，日均完整轮对应 '+avg.toFixed(1)+' 次操作；'
- if(over&&v<=1)return why+'负担偏高，先保留最低名额并观察。'
- return why+({weakDailyLimit:'普通薄弱',backlogDailyLimit:'历史积压',longTermDailyLimit:'长期巩固'})[k]+'名额 '+v+' → '+n+'；'+(over?'负担超目标':net>0?'薄弱增长，优先恢复':'有余量，试消化积压')+'，名额变化约 '+2*(n-v)+' 次基础操作/日，受总目标与重测影响。请到设置手动确认。'
-}
-function reportLink(){
- const box=document.getElementById('dailyReport'),d=todayStr(),j=dayData(d),p=plan(),s=state.settings
- j.after=inventory(d,Date.now());j.size=state.words.length
- const pending=Object.values(p).flat().length
- const missed=state.wrongBook.filter(e=>e.step==='chain'&&e.credit&&e.nextReviewDate<d).length
- const ops=state.logs.filter(x=>x.date===d||!x.date&&getLogDateStr(x)===d).length
- box.innerHTML='<strong>学习报告 · '+d+'</strong><p>完成双向 '+uniq(j.events)+' 词 · '+j.events.length+' 轮，待做 '+pending+' 词<br>操作 '+ops+'/'+s.ops+' · 有效约 '+Math.round(j.seconds/60)+'/'+s.minutes+' 分钟</p>'+(missed?'<p>连续恢复中断 '+missed+' 词，任务保留，成功后从第 1 天重计。</p>':'')+(ops>=s.ops||j.seconds>=60*s.minutes||uniq(j.events)+pending>s.goal?'<p>已达预警或预计超过目标；必要任务保留。</p>':'')+'<p class="small">'+suggest(d)+'</p><details><summary>任务、评分与趋势</summary><div class="small"></div></details>'
- const details=box.querySelector('details')
- const key=p.weak.some(w=>['instant','wait'].includes(getWrongEntry(w.id)?.step))?'weak':['due','weak','backlog','longterm'].find(k=>p[k].length)
- if(key){
-   const go=document.createElement('button')
-   go.className='btn primary';go.textContent='继续 · '+getReviewModeLabel(key)
-   go.onclick=()=>document.getElementById(({due:'openDueTaskBtn',weak:'openWeakTaskBtn',longterm:'openLongTermTaskBtn',backlog:'openBacklogTaskBtn'})[key]).click()
-   box.prepend(go)
- }
- details.ontoggle=()=>{if(details.open)draw(details.querySelector('div'),d,p,7)}
-}
-function draw(box,d,p,n){
- const j=dayData(d),es=j.events,h=state.repair,logs=new Map(),start=addDays(d,1-n)
- for(const l of state.logs){const x=l.date||getLogDateStr(l);if(x>=start&&x<=d){if(!logs.has(x))logs.set(x,[]);logs.get(x).push(l)}}
- const out=[],line=x=>out.push('<p>'+escapeHtml(String(x))+'</p>')
- line('今日新增（按录入日期） '+state.words.filter(x=>x.createdAt===d).length+'；即时 '+es.filter(x=>x.before==='instant').length+'，间隔重测 '+es.filter(x=>x.before==='wait').length+'；合并节省 '+es.filter(x=>x.tasks.length>1).length+' 轮。未做任务顺延，限额 0 暂停单独释放。')
- for(const k of lanes){
-  const a=j.after[k],done=es.filter(x=>x.tasks.includes(k)),left=Object.values(p).flat().filter(w=>{const e=getWrongEntry(w.id),t=normalTask(w,d);return lane(e)===k&&isRecoveryDue(e)||t[0]===k&&t[1]<=d}).length
-  const enter=es.filter(x=>x.to===k&&x.from!==k||x.next===k&&x.tasks.some(t=>['due','longterm','catchup'].includes(t)&&t!==k)).length
-  const transfer=done.filter(x=>['due','longterm','catchup'].includes(k)?x.next!==k:x.to&&x.to!==k).length
-  line(titles[k]+' '+j.before[k].total+' → '+a.total+'；今日到期/逾期/未来 '+[a.due,a.late,a.future].join('/')+'；计划/完成/余 '+[done.length+left,done.length,left].join('/')+'；转入 '+enter+'，转出 '+transfer+'，成功离队 '+done.filter(x=>x.from===k&&!x.to).length)
- }
- const flags=es.flatMap(x=>x.flags)
- line([...new Set(flags)].map(f=>f+' '+flags.filter(x=>x===f).length).join(' · ')||'今日暂无恢复事件')
- const levels={}
- for(const e of state.wrongBook.filter(e=>e.source==='recent')){let k=e.step+':'+e.credit;levels[k]=(levels[k]||0)+1}
- line('恢复分布（阶段:成功数） '+Object.entries(levels).map(([k,v])=>k+' ×'+v).join('，'))
- const tomorrow=addDays(d,1)
- line('明日新到期（不含顺延和未来录入）：正常 '+state.words.filter(w=>normalTask(w,tomorrow)[1]===tomorrow&&normalTask(w,tomorrow)[0]==='due').length+'，恢复与历史 '+state.wrongBook.filter(e=>e.active&&e.nextReviewDate===tomorrow).length)
- const events=Object.entries(state.days).filter(([x])=>x>=start&&x<=d).flatMap(([,a])=>a.events)
- const recovery=events.filter(x=>x.tasks.some(t=>['weak','again'].includes(t))),bad=x=>['Hard','Again'].includes(x)
- const failures=recovery.filter(x=>bad(x.r))
- line(n+' 日新机制：恢复 '+recovery.length+' 轮，成功 '+percent(recovery.length-failures.length,recovery.length)+'，失败 '+percent(failures.length,recovery.length)+'；重入 '+uniq(events.filter(x=>x.flags.includes('重入')))+' 词。')
- line('双向均困难 '+events.filter(x=>bad(x.a)&&bad(x.b)).length+' 轮；拼错/主动放弃造成进入 '+[events.filter(x=>x.spelling&&x.delta===1).length,events.filter(x=>x.giveUp&&x.delta===1).length].join('/')+'（可重合）')
- out.push('<div>'+[1,7,30,90,180].map(i=>'<button class="btn small-btn" data-span="'+i+'">'+i+'日</button>').join(' ')+'</div>')
- line('按入口和方向，分母为该组操作数。旧日志仅按词面估计去重，历史耗时、流转及拼错不可回推；— 为缺失。')
- const groups=new Map()
- for(const a of logs.values())for(const l of a){let k=(l.source||'未知')+' '+(l.pass||'未知');if(!groups.has(k))groups.set(k,[]);groups.get(k).push(l)}
- for(const [k,a] of groups)line(k+' / '+a.length+'：'+ratingLine(a))
- for(let x=d;x>=start;x=addDays(x,-1)){
-  const a=state.days[x],l=logs.get(x)||[],b=a?.after
-  if(!a&&!l.length)continue
-  let desc=x+' · '+new Set(l.map(t=>t.wordId||t.word)).size+' 词 / '+l.length+' 次；'
-  if(b){
-   const weak=b.weak.total+b.again.total,ins=a.events.filter(t=>t.delta===1),ex=a.events.filter(t=>t.delta===-1)
-   desc+='词库 '+a.size+' 薄弱 '+weak+' ('+percent(weak,a.size)+')；入/出事件 '+ins.length+'/'+ex.length+'，去重入/出 '+uniq(ins)+'/'+uniq(ex)+'，净 '+(ins.length-ex.length)+'；历史 '+b.backlog.total+' 长期逾期 '+b.longterm.late+'；恢复失败/重置 '+a.events.filter(t=>t.from&&bad(t.r)).length+'/'+a.events.filter(t=>t.flags.some(f=>f.includes('重置'))).length+'；'+Math.round(a.seconds/60)+' 分钟'
-  }else desc+='队列、耗时 —'
-  if(b)desc+='；新增 '+state.words.filter(w=>w.createdAt===x).length+'，双向 '+a.events.length+' 轮，合并 '+a.events.filter(e=>e.tasks.length>1).length+'，即时/间隔 '+a.events.filter(e=>e.before==='instant').length+'/'+a.events.filter(e=>e.before==='wait').length
-  line(desc);line(ratingLine(l))
- }
- line('迁移时：词/错词/日志 '+[h.words,h.records,h.logs].join('/')+'；异常日期 '+h.badDates+'，遗漏 '+h.missing+'，阶段映射 '+h.stages+'，补习池 '+h.queued+'；当前无日期计划 '+state.words.filter(w=>!validDay(normalTask(w,d)[1])).length)
- box.innerHTML=out.join('')
- box.querySelectorAll('[data-span]').forEach(b=>b.onclick=()=>draw(box,d,p,+b.dataset.span))
- if(/^before-schema8-[a-f0-9]+$/.test(state.originalKey)){
- const b=document.createElement('button');b.className='btn';b.textContent='下载升级前原始数据';b.onclick=async()=>{const raw=await dbGetFrom(STORE_META,state.originalKey);if(raw)downloadJSONFile(raw,'before-schema8.json');else showToast('请使用原设备备份')};box.append(b)}
-}
-
-(async function init() {
-  try {
-    db = await openDB();
-    dbOpenError = null;
-  } catch (error) {
-    db = null;
-    dbOpenError = error;
-  }
-  await cleanupLegacyPronunciationCaches();
-  const loaded = await loadState().catch(e=>{setFatalDataError('初始化停止：'+e.message);return false});
-  selectedDate = todayStr();
-  calendarCursor = new Date();
-  if (!loaded) {
-    renderFatalDataError();
-    bindFatalRecoveryEvents();
-    registerSW();
-    return;
-  }
-  bindFatalRecoveryEvents();
-  bindEvents();
-  applyDraftToInputs('today');
-  applyDraftToInputs('calendar');
-  renderAll();
-  switchTab('dashboard');
-  registerSW();
-})();
