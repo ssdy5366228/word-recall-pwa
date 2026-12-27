@@ -8,9 +8,9 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Word Recall" />
   <title>Word Recall</title>
-  <link rel="manifest" href="./manifest.webmanifest?v=6.3.0-beta.2" />
-  <link rel="apple-touch-icon" href="./icon-180.png?v=6.3.0-beta.2" />
-  <link rel="stylesheet" href="./styles.css?v=6.3.0-beta.2" />
+  <link rel="manifest" href="./manifest.webmanifest?v=6.3.0-beta.4" />
+  <link rel="apple-touch-icon" href="./icon-180.png?v=6.3.0-beta.4" />
+  <link rel="stylesheet" href="./styles.css?v=6.3.0-beta.4" />
 </head>
 <body>
   <header class="app-header">
@@ -22,6 +22,7 @@
 
   <main class="app-main">
     <section id="dashboard" class="view active">
+      <article class="card" id="trialBanner"></article>
       <div class="stats-grid">
         <button class="card stat-card task-card" id="openDueTaskBtn" type="button"><div class="label">今日到期 0–30天</div><div class="value" id="todayDueCount">0</div><div class="small muted" id="dueTaskMeta">今日 0/0</div></button>
         <button class="card stat-card task-card" id="openBacklogTaskBtn" type="button"><div class="label">历史积压</div><div class="value" id="todayBacklogCount">0</div><div class="small muted" id="backlogTaskMeta">今日释放 0</div></button>
@@ -51,7 +52,7 @@
           <p>5. 中文提示最高 Good，英文提示默认建议 Again，启用 Hard 例外时须注明原因；“不会，显示答案”自动判 Again。</p>
         </div>
       </article>
-      <div id="dailyReport" class="card"></div><div id="appVersionLine" class="small muted" style="text-align:center;margin-top:8px;">Version: v6.3.0-beta.2</div>
+      <div id="dailyReport" class="card"></div><div id="appVersionLine" class="small muted" style="text-align:center;margin-top:8px;">Version: v6.3.0-beta.4</div>
     </section>
 
     <section id="review" class="view"><div class="wr-retests card" hidden></div>
@@ -223,6 +224,7 @@
     </section>
 
     <section id="settings" class="view">
+      <article class="card"><div class="section-title">试行功能 · 单独保存</div><p class="small muted">首次确认后生效。暂停时主动答题会恢复；结束后需手动开始。可单独关闭，不改历史数据。V3 次日额外恢复仅计到期 Again 专项和待复核，剔除正常到期重叠。未完成的普通 Hard 仍保留在可选池。</p><div id="trialSettings"></div></article>
       <article class="card">
         <div class="section-title">复习设置</div>
 
@@ -236,7 +238,7 @@
         <input id="intervalInput" value="0,1,3,7,14,21,30,60,90,180" inputmode="numeric" />
         <div class="small muted" style="margin-top:8px;">最后一个阶段完成后，会继续按最后间隔做长期循环，不再在第 30 天结束。</div>
 
-        <label><input id="hintHard" type="checkbox" style="width:auto"> 允许英文提示后注明原因选 Hard（默认建议 Again）</label>
+        <label><input id="hintHard" type="checkbox" style="width:auto"> 允许独立想到整词、仅确认拼写时注明原因选 Hard（依靠提示提取仍选 Again）</label>
         <div id="prefs"></div><label for="backlogDailyLimitSelect">历史积压每日独立上限</label>
         <input id="backlogDailyLimitSelect" type="number" min="0" max="999">
 
@@ -245,7 +247,7 @@
         <div class="small muted" style="margin-top:8px;">上限不是必做数量。按时间余量分批释放，0 暂停单独释放，仍可合并到期任务。</div>
 
         <label for="weakDailyLimitSelect">普通薄弱词每日独立上限</label>
-        <input id="weakDailyLimitSelect" type="number" min="0" max="999" step="1" inputmode="numeric" value="10" />
+        <input id="weakDailyLimitSelect" type="number" min="0" max="999" step="1" inputmode="numeric" value="25" />
         <div class="small muted" style="margin-top:8px;">0 暂停普通名额；Again 必测不受限。重合任务不另占名额。</div>
 
         <div class="button-row wrap">
@@ -299,6 +301,7 @@
         <div class="banner" style="background:#fff7ed;color:#b45309;">更新程序前建议先导出备份。</div>
         <div class="banner" style="background:#fef2f2;color:#dc2626;">导入 JSON 会覆盖当前本地数据。</div>
         <details><summary>当前数据诊断及旧迁移记录</summary><p id="schemaHealth"></p></details>
+<label class="btn file-btn">仅迁移义项补丁<input type="file" id="groupPatch" hidden accept="application/json"></label>
 <label class="btn file-btn">只追加新词 JSON<input type="file" id="appendFile" hidden accept="application/json"></label>
 <div id="dataMsg" class="banner hidden"></div>
 
@@ -384,13 +387,13 @@
     </div>
   </div>
 
-  <script src="./app.js?v=6.3.0-beta.2" defer></script>
-  <script src="./storage.js?v=6.3.0-beta.2" defer></script>
-  <script src="./sessions.js?v=6.3.0-beta.2" defer></script>
-  <script src="./planner.js?v=6.3.0-beta.2" defer></script>
-  <script src="./audio.js?v=6.3.0-beta.2" defer></script>
-  <script src="./stats.js?v=6.3.0-beta.2" defer></script>
-  <script src="./meanings.js?v=6.3.0-beta.2" defer></script>
-  <script src="./start.js?v=6.3.0-beta.2" defer></script>
+  <script src="./app.js?v=6.3.0-beta.4" defer></script>
+  <script src="./storage.js?v=6.3.0-beta.4" defer></script>
+  <script src="./sessions.js?v=6.3.0-beta.4" defer></script>
+  <script src="./planner.js?v=6.3.0-beta.4" defer></script>
+  <script src="./audio.js?v=6.3.0-beta.4" defer></script>
+  <script src="./stats.js?v=6.3.0-beta.4" defer></script>
+  <script src="./meanings.js?v=6.3.0-beta.4" defer></script>
+  <script src="./start.js?v=6.3.0-beta.4" defer></script>
 </body>
 </html>

@@ -55,11 +55,21 @@ function saveGroups(w){
 function showGroups(w,host){
   for(const g of w.meaningGroups||[]){
     const p=document.createElement('p')
-    p.textContent=[g.level,g.pos,g.senses.join(' / '),g.weak?'此义薄弱':'',g.confirmed?'':'待审核',coverMode?'':g.usage,coverMode?'':g.example,coverMode?'':g.exampleMeaning].filter(Boolean).join(' · ')
+    p.textContent=[g.level,coverMode?maskLatin(g.pos):g.pos,coverMode?maskLatin(g.senses.join(" / ")):g.senses.join(" / "),g.weak?'此义薄弱':'',g.confirmed?'':'待审核',coverMode?'':g.usage,coverMode?'':g.example,coverMode?'':g.exampleMeaning].filter(Boolean).join(' · ')
     host.append(p)
   }
 }
 function bindGroups(){
+  document.getElementById('groupPatch').onchange=async ev=>{
+    const file=ev.target.files[0];ev.target.value='';if(!file)return
+    try{
+      const {next,n}=applyGroupPatch(JSON.parse(await file.text()))
+      if(!n)return showToast('已应用，无变化')
+      if(!confirm('将更新 '+n+' 词的分组版本，不替换词库和日程。继续？'))return
+      noteChange(next,'义项迁移',0,n,'用户确认')
+      await saveState(next,{snapshotReason:'义项迁移前'});renderAll();showToast('已迁移 '+n+' 词')
+    }catch(e){showToast('未迁移：'+e.message)}
+  }
   document.getElementById('appendFile').onchange=async ev=>{
     const file=ev.target.files[0];ev.target.value='';if(!file)return
     try{
@@ -75,11 +85,53 @@ function bindGroups(){
         known.add(name)
         const {word,meaning,example,exampleMeaning,phonetic,tags,meaningGroups}=row
         if(meaningGroups&&(!Array.isArray(meaningGroups)||meaningGroups.some(g=>!Array.isArray(g.senses))))throw Error('分组须为带 senses 数组的对象')
-        next.words.push(normalizeWord({word,meaning,example,exampleMeaning,phonetic,tags,meaningGroups:meaningGroups?.map(g=>({...g,id:g.id||uuid()})),createdAt:todayStr(),nextReviewDate:todayStr()}));n++
+        const gs=meaningGroups?.map(g=>({...g,id:g.id||uuid()}))
+        if(gs?.length)validateGroups(gs)
+        const fresh=normalizeWord({word,meaning,example,exampleMeaning,phonetic,tags,createdAt:todayStr(),nextReviewDate:todayStr()})
+        const reserved=new Set([...Object.keys(fresh),'id','meaningGroups','groupVersion','groupStatus','reviewedOnDates','lastReviewDate','recheckPending','coreFinished','unscheduled'])
+        const extra=Object.fromEntries(Object.entries(row).filter(([k])=>!reserved.has(k)))
+        next.words.push({...extra,...fresh,...(gs?.length?{meaningGroups:gs,groupVersion:row.groupVersion??1,groupStatus:row.groupStatus??'待审核'}:{})});n++
       }
       if(!n)return showToast('均为已有词')
       if(!confirm('追加 '+n+' 个新词，跳过重复 '+(rows.length-n)+' 个？'))return
       await saveState(next,{snapshotReason:'追加新词前'});renderAll();showToast('新词已加入今日任务')
     }catch(err){showToast('未追加：'+err.message)}
   }
+}
+// Dedicated explicit patch, no date or word-text changes.
+function validateGroups(gs){
+  const ids=new Set()
+  if(!Array.isArray(gs)||!gs.length)throw Error('缺少分组')
+  for(const g of gs){
+    if(!g||typeof g.id!=='string'||!g.id.trim()||ids.has(g.id)||!['A','B','C'].includes(g.level)||
+      !Array.isArray(g.senses)||!g.senses.length||g.senses.some(t=>typeof t!=='string'||!t.trim()))throw Error('分组 ID、级别或释义异常')
+    ids.add(g.id)
+  }
+}
+function applyGroupPatch(input){
+  if(input?.kind!=='meaningGroups-v2'||!Array.isArray(input.changes)||!input.changes.length)throw Error('请选择专用分组补丁')
+  const next=cloneValue(state),seen=new Set()
+  let n=0
+  for(const row of input.changes){
+    const w=next.words.find(x=>x.id===row.wordId)
+    if(!w||w.word!==row.word||seen.has(w.id))throw Error('词 ID、拼写不符或重复')
+    seen.add(w.id);validateGroups(row.meaningGroups)
+    if(row.to!==row.from+1||!Number.isInteger(row.from)||row.from<0)throw Error('分组版本必须逐次升级')
+    // Patch changes grouping only. Existing human flags belong to the local group ID.
+    const incoming=row.meaningGroups.map(g=>{
+      const old=w.meaningGroups?.find(v=>v.id===g.id)
+      const copy={...g}
+      for(const key of ['confirmed','weak'])if(old&&Object.hasOwn(old,key))copy[key]=old[key]
+      return copy
+    })
+    if(w.groupVersion===row.to&&JSON.stringify(w.meaningGroups)===JSON.stringify(incoming))continue
+    if((w.groupVersion??0)!==row.from||sessionReferencesWord(w.id)||JSON.stringify(w.meaningGroups||[])!==JSON.stringify(row.previous))throw Error(w.word+' 版本或原组冲突，或队列未完成')
+    if((w.meaningGroups||[]).some(g=>!row.meaningGroups.some(r=>r.id===g.id)))throw Error('不可移除已有组 ID')
+    const updated=incoming.map(g=>({...w.meaningGroups?.find(v=>v.id===g.id),...g}))
+    if(JSON.stringify(updated)!==JSON.stringify(incoming))throw Error('请提供完整分组，原扩展字段须保留且顺序一致')
+    w.meaningGroups=updated
+    w.groupStatus=updated.every(g=>g.confirmed===true)?'人工确认':'待审核'
+    w.groupVersion=row.to;n++
+  }
+  return {next,n}
 }

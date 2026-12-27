@@ -124,7 +124,7 @@ function requestCheckpoint(){
   checkpointDirty=true
   // Crash journal only for uncommitted UI evidence. Never reapply over another revision.
   try{
-    const body={rev:currentRevision,stamp:expectedStamp,sessions:state.sessions}
+    const body={rev:currentRevision,stamp:expectedStamp,sessions:state.sessions,clockStops:state.clockStops}
     sessionStorage.setItem(DRAFT9,JSON.stringify({body,checksum:checksumState(body)}))
   }catch{}
   clearTimeout(checkpointTimer)
@@ -139,7 +139,10 @@ function restoreCheckpoint(){
   let journal
   try{journal=JSON.parse(sessionStorage.getItem(DRAFT9))}catch{}
   const b=journal?.body
-  if(b&&b.rev===currentRevision&&b.stamp===expectedStamp&&checksumState(b)===journal.checksum)state.sessions=b.sessions
+  if(b&&b.rev===currentRevision&&b.stamp===expectedStamp&&checksumState(b)===journal.checksum){
+    state.sessions=b.sessions
+    if(b.clockStops)state.clockStops=b.clockStops
+  }
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden)setTimeout(flushCheckpoint,0)})
 window.addEventListener('pagehide',()=>{if(!reviewSubmitting)flushCheckpoint()})

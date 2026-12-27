@@ -1,4 +1,4 @@
-// Word Recall 6.3.0-beta.2. This script runs after the app's media/cache helpers.
+// Word Recall 6.3.0-beta.4. This script runs after the app's media/cache helpers.
 // Only playback requests can change the shared output. Prefetch never plays audio.
 const wrPronunciation = (() => {
   const budgetMs = 4800, backupMs = 950;
@@ -233,14 +233,14 @@ const wrPronunciation = (() => {
     }
   }
   function emit(job,phase,at,source) {
-    try {window.dispatchEvent(new CustomEvent('wr-audio',{detail:{phase,at,id:job.id,source}}))} catch{}
+    try {window.dispatchEvent(new CustomEvent('wr-audio',{detail:{phase,at,id:job.id,source,wordId:job.wordId}}))} catch{}
   }
   function finish(job,ok,source,cancelled=false) {
     if(job.done) return;
     job.done=true;
     const endAt=clock(), {id,wordId,auto,at,errors}=job;
     const row={id,wordId,auto,source,at,endAt,cacheHit:source==='cache',ok,cancelled,errors,
-      startedAt:ok?endAt:null,latencyMs:ok?Math.max(0,endAt-at):null};
+      callbackMs:Math.max(0,endAt-at),audibleMs:null,startedAt:ok?endAt:null,latencyMs:ok?Math.max(0,endAt-at):null};
     emit(job,'end',endAt,source);
     // These diagnostics ride on the next normal save, not a racing DB write.
     if(state.days && !appLocked) {

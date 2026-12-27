@@ -321,3 +321,10 @@ body[aria-busy="true"]::after {
 
 
 .task-card{width:100%;text-align:left;border:1px solid #dbe3ef;font:inherit;cursor:pointer}.task-card:active{transform:scale(.99)}
+
+#trialSettings label,.sensePanel label{display:flex;align-items:center;gap:.55rem;margin:.65rem 0;overflow-wrap:anywhere}
+#trialSettings input,.sensePanel input{width:auto;flex:none}
+.sensePanel{margin:.75rem 0;padding:.65rem;border:1px solid #90a8ce;border-radius:12px}
+.sensePanel select{margin-left:auto;width:7rem;flex:none}
+.sensePanel button,.wr-clock button{margin:.2rem}
+#trialBanner p{font-size:.9rem;line-height:1.65}

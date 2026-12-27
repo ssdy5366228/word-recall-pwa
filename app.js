@@ -1,5 +1,5 @@
-const APP_VERSION = 'v6.3.0-beta.2';
-const APP_VERSION_NUMBER = '6.3.0-beta.2';
+const APP_VERSION = 'v6.3.0-beta.4';
+const APP_VERSION_NUMBER = '6.3.0-beta.4';
 const SCHEMA_VERSION = 9;
 const DB_NAME = 'word_recall_pwa_db';
 const DB_VERSION = 7;
@@ -39,7 +39,7 @@ const defaultState = {
     intervals: DEFAULT_INTERVALS,
     backlogDailyLimit: 8,
     longTermDailyLimit: 10,
-    weakDailyLimit: 10,
+    weakDailyLimit: 25,
     pronunciationLocale: 'en-US',
     autoPronounce: true,
     cachePronunciationOnAdd: true,
@@ -357,7 +357,7 @@ async function persistPreparedState(prepared, options = {}) {
     // A pagehide/input journal can advance while IndexedDB commits. Keep only
     // that UI evidence for the next checkpoint, never an old library or log.
     const keepDraft=checkpointDirty&&!options.allowLargeDecrease&&!reviewSubmitting
-    state=keepDraft?{...prepared,sessions:state.sessions}:prepared
+    state=keepDraft?{...prepared,sessions:state.sessions,...(state.clockStops?{clockStops:state.clockStops}:{})}:prepared
   }
   currentRevision = revision;
   lastKnownMeta = metadata;
@@ -536,7 +536,7 @@ function bindFatalRecoveryEvents() {
         if (!shape.ok) throw new Error(shape.error);
         const prepared = sanitizeImportedState(raw);
         if(raw.schema!==9)prepared.originalKey=await protectOriginal(raw);
-        await createSnapshot('fatal-import-before',state);
+        if(!await createSnapshot('fatal-import-before',state))throw Error('操作前快照失败，未覆盖');
         await saveState(prepared, { owner, skipDailySnapshot:true, allowLargeDecrease: true, migratedFrom: 'fatal-backup-import', migrationTime: new Date().toISOString() });
       })
       location.reload();
@@ -1812,17 +1812,14 @@ function getSavedTodayTaskSession(mode) {
 function getTodayTaskProgress(k,n){const completed=finished(k).size,total=completed+n;return {completed,total,done:total>0&&!n}}
 
 function formatTaskProgressMeta(progress) {
-  if (!progress.total) return '今日无任务';
-  return `今日 ${progress.completed}/${progress.total}${progress.done ? ' · 已完成' : ''}`;
+  if (!progress.total) return '当前无释放';
+  return `今日 ${progress.completed}/${progress.total}${progress.done ? ' · 已释放部分完成' : ''}`;
 }
 
 function getTodayLongTermWords(){return plan().longterm}
 
-function getBatchSummary(targetDate = todayStr()) {
-  const dueWords = getTodayDueWords(targetDate);
-  const sessionIsCurrent = reviewSession
-    && reviewSession.contextKey === 'today:due'
-    && !reviewSession.completed;
+function getBatchSummary(targetDate=todayStr(),dueWords=getTodayDueWords(targetDate)) {
+  const sessionIsCurrent=getSavedTodayTaskSession('due')
   return getCoreIntervals().map(interval => {
     const sourceDate = addDays(targetDate, -interval);
     const words = dueWords.filter(word => {
@@ -1833,7 +1830,7 @@ function getBatchSummary(targetDate = todayStr()) {
     let phase2Done = 0;
     if (sessionIsCurrent) {
       words.forEach(word => {
-        const result = reviewSession.roundRatings?.[word.id] || {};
+        const result = sessionIsCurrent.roundRatings?.[word.id] || {};
         if (result.phase1) phase1Done += 1;
         if (result.phase2) phase2Done += 1;
       });
@@ -1985,7 +1982,7 @@ async function loadState() {
     try{state.originalKey=await protectOriginal(selected.rawState)}catch(e){setFatalDataError('升级前备份失败：'+e.message);return false}
 
     const migrationSource = isVersionUpgrade ? `${selected.source}:${selected.metadata.appVersion}->${APP_VERSION_NUMBER}` : selected.source;
-    await createSnapshot(`migration-before:${migrationSource}`, state);
+    if(!await createSnapshot(`migration-before:${migrationSource}`, state))throw Error('升级快照失败，未写入')
     await persistPreparedState(state, {
       allowLargeDecrease: true,
       migratedFrom: migrationSource,
@@ -2018,7 +2015,7 @@ async function saveState(nextState = state, options = {}) {
     if(generation!==foregroundGeneration)throw Error('数据已有更新，本次未写入，请重试')
     const prepared = sanitizeImportedState(immutableInput);
     if (!options.skipDailySnapshot && lastKnownMeta?.lastDailySnapshotDate !== todayStr()) {
-      await createSnapshot('daily-first-save', before);
+      if(!await createSnapshot('daily-first-save', before))throw Error('当日快照失败，已停止保存，请检查存储空间后重试');
       options = { ...options, lastDailySnapshotDate: todayStr() };
     }
     if(options.snapshotReason && !await createSnapshot(options.snapshotReason,state))throw Error('操作前快照失败，已停止');
@@ -2060,6 +2057,7 @@ async function runReviewSubmission(kind, operation) {
 
 async function submitOwnedReview(kind,operation,owner){
   wrTimerFlush();
+  if(trialOn('timer'))tBeginSave()
   reviewSubmitting = true;
   let committed=false;const beforeState = cloneValue(state);
   const beforeNormal = reviewSession ? cloneValue(reviewSession) : null;
@@ -2073,6 +2071,7 @@ async function submitOwnedReview(kind,operation,owner){
 
     await saveState(state,{owner,beforeState});committed=true;
     reviewSubmitting = false;
+    if(trialOn('timer'))tEndSave()
 
 
     if (kind === 'normal') {
@@ -2102,6 +2101,7 @@ async function submitOwnedReview(kind,operation,owner){
   } finally {
     reviewSubmitting = false;
     setReviewControlsDisabled(false);
+    if(trialOn('timer')&&timer2.saving)tEndSave(false)
     wrTimerView();
   }
 }
@@ -2149,7 +2149,7 @@ function buildNormalQueue() {
   if(normalReviewMode==='again')return retests().map(e=>state.words.find(w=>w.id===e.wordId)).filter(Boolean);
   if (normalReviewMode === 'backlog') return getTodayBacklogWords();
   if (normalReviewMode === 'longterm') return getTodayLongTermWords(todayStr());
-  if (normalReviewMode === 'weak') return getTodayWeakWords();
+  if (normalReviewMode === 'weak') return weakQueue(plan());
   return getTodayDueWords(todayStr());
 }
 
@@ -2196,13 +2196,14 @@ function startNormalReviewSession() {
     usedHint: false,
     forcedAgain: false,
   };
+  reviewSession.offer=trialOn('scheduler')?plan().budget.offer:null
   persistNormalReviewSession();
 }
 
 function startWrongBookSession(queueOverride = null, remedialRound = 0) {
   const queue=queueOverride||allowedWrong();
   wrongBookSession = {
-    type: 'wrongbook',
+    type: 'wrongbook',offer:trialOn("scheduler")?plan().budget.offer:null,
     sessionDate: todayStr(),
     queueIds: queue.map(w => w.id),
     batchSize: getBatchSize(),
@@ -2250,35 +2251,40 @@ function getSessionBatch(session) {
   return { queue, batches, batch, item: batch[session.wordIndex] || null, baseBatches: batches };
 }
 
+function allowSpellingException(){
+  return trialOn('grading')?state.settings.hintHardException===true:state.settings.hintHardException!==false
+}
 function englishHintGuide(){
-  return state.settings.hintHardException===false
+  return !allowSpellingException()
     ? '英文提示后判 Again（Hard 例外已关闭）'
     : '依赖英文提示建议 Again；仅部分依赖可选 Hard，须注明原因'
 }
 function renderDashboard() {
-  reportLink();
+  const current=plan()
+  reportLink(current);
+  drawTrial(current)
   const today = todayStr();
   const groups = getNormalQueueGroups(today);
-  const dueWords=plan().due;
+  const dueWords=current.due;
   const longTermAll = groups.longTermDue;
-  const longTermReleased = getTodayLongTermWords(today);
+  const longTermReleased = current.longterm;
   const dueRecovery = getWrongBookItems({ dueOnly: true });
   const activeWrong = getWrongBookItems();
   const backlogAll = activeWrong.filter(item => item.source !== 'recent');
   const weakAll = activeWrong.filter(item => item.source === 'recent');
-  const backlogReleased = getTodayBacklogWords();
-  const weakReleased = getTodayWeakWords();
+  const backlogReleased = current.backlog;
+  const weakReleased = current.weak;
   const recentDue = dueRecovery.filter(item => item.source === 'recent').length;
   const legacyDue = dueRecovery.filter(item => item.source !== 'recent').length;
   const newCount = state.words.filter(word => word.createdAt === today).length;
-  const batchSummary = getBatchSummary(today);
+  const batchSummary = getBatchSummary(today,dueWords);
 
   const dueProgress = getTodayTaskProgress('due', dueWords.length);
   const backlogProgress = getTodayTaskProgress('backlog', backlogReleased.length, state.settings.backlogDailyLimit);
   const longTermProgress = getTodayTaskProgress('longterm', longTermReleased.length, state.settings.longTermDailyLimit);
   const weakCompleted = getTodayCompletedTaskKeys('weak').size;
   const pendingRetests = activeWrong.filter(item => item.sameDayRetestAt > Date.now());
-  const weakProgress = { completed: weakCompleted, total: weakCompleted + weakReleased.length, done: weakReleased.length === 0 && pendingRetests.length === 0 };
+  const weakProgress = { completed: weakCompleted, total: weakCompleted + weakReleased.length, done: weakCompleted>0 && weakReleased.length === 0 && pendingRetests.length === 0 };
   const coreIntervalsText = getCoreIntervals().join('/') || '未设置';
   const longTermIntervalsText = getLongTermIntervals().join('/') || '未设置';
 
@@ -2293,11 +2299,11 @@ function renderDashboard() {
   document.getElementById('todayNewQuota').textContent = state.settings.dailyQuota;
   document.getElementById('totalWordCount').textContent = state.words.length;
   document.getElementById('todayPlan').innerHTML = `
-    <p>① 今日到期（${coreIntervalsText} 天）：<strong>${dueProgress.completed}/${dueProgress.total}</strong>${dueProgress.done ? '，已完成。' : '。'}</p>
-    <p>② 历史积压：当前待处理 <strong>${legacyDue}</strong> 个；今日 <strong>${backlogProgress.completed}/${backlogProgress.total}</strong>${backlogProgress.done ? '，已完成。' : '。'}</p>
-    <p>③ 长期巩固（${longTermIntervalsText} 天）：当前待处理 <strong>${longTermAll.length}</strong> 个；今日 <strong>${longTermProgress.completed}/${longTermProgress.total}</strong>${longTermProgress.done ? '，已完成。' : '。'}</p>
+    <p>① 今日到期（${coreIntervalsText} 天）：<strong>${dueProgress.completed}/${dueProgress.total}</strong>${dueProgress.done ? '，已释放部分完成。' : '。'}</p>
+    <p>② 历史积压：当前待处理 <strong>${legacyDue}</strong> 个；今日 <strong>${backlogProgress.completed}/${backlogProgress.total}</strong>${backlogProgress.done ? '，已释放部分完成。' : '。'}</p>
+    <p>③ 长期巩固（${longTermIntervalsText} 天）：当前待处理 <strong>${longTermAll.length}</strong> 个；今日 <strong>${longTermProgress.completed}/${longTermProgress.total}</strong>${longTermProgress.done ? '，已释放部分完成。' : '。'}</p>
     <p>④ 当日 Again：自主选择即时补救，成功后至少等 10 分钟，再点“现在补测”。等待中 ${pendingRetests.length} 个。后续连续 ${state.settings.chain} 天复习，漏日重计；Hard 按阶段退级或重测，Again 重新开始。</p>
-    <p>⑤ 薄弱词恢复（Again到期不受额度限制）：当前待处理 <strong>${recentDue}</strong> 个；今日 <strong>${weakProgress.completed}/${weakProgress.total}</strong>${weakProgress.done ? '，已完成。' : '。'}</p>
+    <p>⑤ 薄弱词恢复（Again到期不受额度限制）：当前待处理 <strong>${recentDue}</strong> 个；今日 <strong>${weakProgress.completed}/${weakProgress.total}</strong>${weakProgress.done ? '，已释放部分完成。' : '。'}</p>
     <p>今天已录入新词 <strong>${newCount}</strong> / ${state.settings.dailyQuota}。${newCount < state.settings.dailyQuota ? `还可新增 <strong>${state.settings.dailyQuota - newCount}</strong> 个。` : '<span style="color:#059669">今日新词目标已达到。</span>'}</p>
   `;
   const descendingCore = [...getCoreIntervals()].sort((a, b) => b - a).join('→') || '未设置';
@@ -2311,22 +2317,19 @@ function renderDashboard() {
   const duePhase1Done = batchSummary.reduce((sum, item) => sum + item.phase1Done, 0);
   const duePhase2Done = batchSummary.reduce((sum, item) => sum + item.phase2Done, 0);
   document.getElementById('batchSummary').innerHTML = batchSummary.length
-    ? `<p><strong>整体进度：</strong>英→中 ${duePhase1Done}/${dueWords.length}；中→英 ${duePhase2Done}/${dueWords.length}</p>`
+    ? '<p>初始计划与后续释放分开统计；完成量按实际有效结算。当前待做 '+dueWords.length+' 词。</p>'
       + batchSummary.map(item => `
         <p>${item.interval} 天节点（含顺延）：共 <strong>${item.count}</strong> 个；
         英→中剩余 <strong>${item.phase1Remaining}</strong>；中→英剩余 <strong>${item.phase2Remaining}</strong></p>
       `).join('')
     : '<p class="muted">今天没有 0–30 天阶段真正到期的单词。</p>';
   document.getElementById('appVersionLine').textContent = `Version: ${APP_VERSION}`;
-  const openTask=mode=>{
-    activateNormalReviewTask(mode, { type: 'today', sourceDate: null });
-    switchTab('review');
-  };
+  const openTask=mode=>claim(routeMode(mode));
   document.getElementById('openDueTaskBtn').onclick = () => openTask('due');
   document.getElementById('openBacklogTaskBtn').onclick = () => openTask('backlog');
   document.getElementById('openLongTermTaskBtn').onclick = () => openTask('longterm');
   document.getElementById('openWeakTaskBtn').onclick = () => openTask('weak');
-  plannerPanel(document.getElementById('budgetPanel'),plan());drawResume();
+  plannerPanel(document.getElementById('budgetPanel'),current);drawResume();
 }
 
 
@@ -2338,11 +2341,11 @@ function coverMeaning(text) {
 }
 function displayPrompt(item,phase,s){
   if(phase===1)return coverMode?'听音回忆':item.word
-  const chinese=item.meaning.replace(/[a-z]+(?:['’-][a-z]+)*/gi,'＿')
+  const chinese=maskLatin(item.meaning)
   return coverMode&&s.shortPrompt?coverMeaning(chinese):chinese
 }
 function displayAnswerWord(item,phase){return coverMode&&phase===1?'（英文已遮盖）':item.word}
-function displayAnswerMeaning(item){return item.meaning}
+function displayAnswerMeaning(item,phase){return coverMode&&phase===1?maskLatin(item.meaning):item.meaning}
 
 function renderCoverControl(containerId, rerender) {
   const host=document.getElementById(containerId);
@@ -2477,7 +2480,7 @@ function renderBasicReview() {
   }
 
   if (session.usedHint) {
-    hintBox.textContent = session.phase === 1 ? makeMeaningHint(item.meaning) : makeEnglishHint(item.word);
+    hintBox.textContent = session.phase === 1 ? makeMeaningHint(coverMode?maskLatin(item.meaning):item.meaning) : makeEnglishHint(item.word);
     hintBox.classList.remove('hidden');
   } else {
     hintBox.textContent = '';
@@ -2531,7 +2534,7 @@ function renderBasicReview() {
     renderReview();
   };
 
-  const apply = rating => runReviewSubmission('normal', async () => {
+  const apply = rating => confirmSense(session,rating)&&runReviewSubmission('normal', async () => {
     const finalRating = capRatingForHint(rating, session.usedHint,session.phase);
     await finishNormalReviewStep(finalRating, finalRating === 'Again');
   });
@@ -2675,7 +2678,7 @@ function renderBasicWrongBook() {
 
   const check = session.phase === 2 ? getEnglishCheckResult(session.inputValue, item.word) : null;
   if (session.phase === 2 && session.showAnswer) session.autoAgainReady = !check.isCorrect;
-  const hintText = session.usedHint ? (session.phase === 1 ? makeMeaningHint(item.meaning) : makeEnglishHint(item.word)) : '';
+  const hintText = session.usedHint ? (session.phase === 1 ? makeMeaningHint(coverMode?maskLatin(item.meaning):item.meaning) : makeEnglishHint(item.word)) : '';
   const sourceText = item.source === 'recent' ? '近期薄弱词' : '历史积压词';
   box.innerHTML = `
     <div class="summary-pill">${session.remedialRound ? `当天补强第 ${session.remedialRound} 轮 · ` : ''}小批次 ${Math.min(session.batchIndex + 1, batches.length)}/${batches.length} · 第 ${session.phase} 轮 · ${Math.min(session.wordIndex + 1, batch.length)}/${batch.length}</div>
@@ -2745,7 +2748,7 @@ function renderBasicWrongBook() {
   }
 
   const actions = document.getElementById('wrongbookActions');
-  const submit = rating => runReviewSubmission('wrongbook', async () => {
+  const submit = rating => confirmSense(session,rating)&&runReviewSubmission('wrongbook', async () => {
     await finishWrongBookReviewStep(capRatingForHint(rating, session.usedHint,session.phase));
   });
 
@@ -3008,7 +3011,7 @@ function renderWrongBookList(items = getWrongBookItems()) {
   const card = document.getElementById('wrongbookListCard');
   const container = document.getElementById('wrongbookList');
   const toggleBtn = document.getElementById('wrongbookListToggleBtn');
-  if (!items.length) {
+  if (!items.length || coverMode) {
     if (card) card.classList.add('hidden');
     return;
   }
@@ -3044,7 +3047,8 @@ function renderLog() {
 }
 
 function renderSettings() {
-  document.getElementById('hintHard').checked=state.settings.hintHardException!==false
+  trialSettings()
+  document.getElementById('hintHard').checked=allowSpellingException()
   document.getElementById('schemaHealth').textContent=diagnosticsText(state);
   document.getElementById('dailyQuotaSelect').value = String(state.settings.dailyQuota);
   document.getElementById('intervalInput').value = state.settings.intervals.join(',');
@@ -3170,6 +3174,7 @@ function renderSettings() {
 }
 
 function switchTab(tabId){
+  if(trialOn('timer')&&!reviewSubmitting&&timer2.mono!=null)tStop('离开页面')
   if(reviewSubmitting)return;
   wrTimerFlush()
   if(document.getElementById('review').classList.contains('active')&&tabId!=='review')persistNormalReviewSession()
@@ -3488,7 +3493,7 @@ function bindEvents() {
   document.getElementById('skipBtn').addEventListener('click', () => {
     // Grade only the displayed card. Rechecking a preview here could change it.
     if (!reviewSession || reviewSession.completed || !getSessionBatch(reviewSession).item) return;
-    runReviewSubmission('normal', () => finishNormalReviewStep('Again', true));
+    runReviewSubmission('normal', () => {reviewSession.skipped=true;return finishNormalReviewStep('Again', true)});
   });
   document.getElementById('reviewInputEnglish').addEventListener('input', e => {
     if(reviewSession?.showAnswer||reviewSubmitting)return;
@@ -3827,6 +3832,9 @@ function settle(w,r,hint,uid,mode,d=todayStr(),now=Date.now()){
     ev.flags.push('待复核已测');ev.recheck=true;ev.slot=''
     delete w.recheckPending;if(e)delete e.recheckPending
   }
+  ev.arrivals={}
+  if(base&&t[0]!=='due')ev.arrivals.longterm=w.catchupPending||w.scheduleStage<=state.settings.intervals.findIndex(n=>n>30)?'first':'return'
+  if(due&&group(from)==='backlog')ev.arrivals.backlog=from==='verify'?'return':'first'
   if(base)advance(w,t,r,d)
   w.lastFinalRating=r;w.lastReviewDate=d
   const flag=x=>ev.flags.push(x)
